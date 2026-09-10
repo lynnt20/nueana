@@ -344,7 +344,10 @@ def plot_unfolded_result(
     chisq_label_fmt : callable, optional
         ``f(label, chisq, ndof) -> str``. Defaults to :func:`~nueana.funcs.format_chisq_label`.
     show_norm_band : bool, optional
-        Decompose UnfoldCov and draw the normalisation component as a gray fill. Default True.
+        Decompose the systematic covariance into norm + shape components and draw the
+        normalisation component as a gray fill.  When ``stat_cov`` is provided, stat is
+        subtracted from ``UnfoldCov`` before decomposing so the band reflects
+        systematic-only normalisation uncertainty.  Default True.
     norm_band_ref : str, optional
         Truth key used as reference for decompose_cov. Default is the first key in truths.
     norm_band_label : str, optional
@@ -354,11 +357,13 @@ def plot_unfolded_result(
     ylabel : str, optional
         Y-axis label. None derives a dσ/d<var> label; empty string skips it.
     stat_cov : np.ndarray or None, optional
-        Pre-unfolding statistical covariance in event-count² units at mcbnb_pot (e.g.
-        ``data_stat_energy`` passed as ``extra_cov`` to ``unfold()``).  When provided,
-        the errorbar is split: an outer bar (stat+syst, larger caps, thin line)
-        and an inner bar (stat-only, smaller caps, carries the legend label).
-        When None a single total-error bar is drawn.
+        Pre-unfolding statistical covariance in event-count² units at mcbnb_pot.
+        When provided, errorbars are split: outer bar (larger caps) shows shape syst +
+        stat; inner bar (smaller caps) shows stat-only.  Stat is propagated via
+        ``CovRotation`` and subtracted from ``UnfoldCov`` before the norm/shape
+        decomposition, so the norm band reflects systematic normalisation only.
+        When None a single error bar is drawn (shape syst only when ``show_norm_band=True``,
+        total otherwise).
 
     Returns
     -------
@@ -383,24 +388,45 @@ def plot_unfolded_result(
     if truth_colors is None:
         truth_colors = {}
 
-    # Unfolded data point — one bar (total) or two bars (stat / stat+syst)
-    y          = unfold / widths
-    total_err  = np.sqrt(np.clip(np.diag(cov), 0.0, None)) / widths
+    # Propagate stat through the unfolding operator early — needed for both
+    # the inner errorbar and for subtracting stat before decomposing norm/shape.
+    # CovRotation is the full (n_true x n_reco) unfolding operator; WF is
+    # only the 1D diagonal factors in SVD space and cannot be used directly.
+    stat_unfolded_cov = None
     if stat_cov is not None:
-        # CovRotation is the full (n_true x n_reco) unfolding operator; WF is
-        # only the 1D diagonal factors in SVD space and cannot be used directly.
         cov_rot = np.asarray(result['CovRotation'])
         stat_unfolded_cov = cov_rot @ (np.asarray(stat_cov) * xsec_scale ** 2) @ cov_rot.T
+
+    # Decompose the systematic-only covariance (stat subtracted first) so that
+    # cov_norm and cov_shape reflect systematic contributions only.
+    cov_norm = cov_shape = None
+    if show_norm_band:
+        ref_key   = norm_band_ref if norm_band_ref is not None else next(iter(truths))
+        ref_smear = smear @ truths[ref_key] * xsec_scale
+        decomp_cov = cov - stat_unfolded_cov if stat_unfolded_cov is not None else cov
+        cov_norm, cov_shape = decompose_cov(decomp_cov, ref_smear)
+
+    # Unfolded data errorbars.
+    y = unfold / widths
+    if stat_unfolded_cov is not None:
         stat_err = np.sqrt(np.clip(np.diag(stat_unfolded_cov), 0.0, None)) / widths
-        # Outer bar: total (stat+syst), thin line with caps
-        ax.errorbar(centers, y, yerr=total_err,
+        if cov_shape is not None:
+            # Outer: shape syst + stat.  Clipping cov_shape diagonal before adding
+            # stat guarantees outer_err ≥ stat_err even when cov_shape has small
+            # negative diagonal elements from floating-point subtraction.
+            outer_diag = (np.clip(np.diag(cov_shape), 0.0, None)
+                          + np.clip(np.diag(stat_unfolded_cov), 0.0, None))
+        else:
+            outer_diag = np.clip(np.diag(cov), 0.0, None)
+        outer_err = np.sqrt(outer_diag) / widths
+        ax.errorbar(centers, y, yerr=outer_err,
                     fmt='k.', capsize=4, lw=1, capthick=1)
-        # Inner bar: stat-only, thicker line — dominates the overlap region
-        # so the subpixel misalignment between the two lw values is invisible
         ax.errorbar(centers, y, yerr=stat_err,
                     fmt='k.', capsize=2, lw=1, capthick=1, label=data_label)
     else:
-        ax.errorbar(centers, y, yerr=total_err, fmt='k.', label=data_label)
+        err_cov = cov_shape if cov_shape is not None else cov
+        err = np.sqrt(np.clip(np.diag(err_cov), 0.0, None)) / widths
+        ax.errorbar(centers, y, yerr=err, fmt='k.', label=data_label)
 
     # Truth overlays
     chisqs: dict[str, float] = {}
@@ -417,11 +443,7 @@ def plot_unfolded_result(
             label=chisq_label_fmt(label, chisq, nbins),
         )
 
-    cov_norm = cov_shape = None
     if show_norm_band:
-        ref_key   = norm_band_ref if norm_band_ref is not None else next(iter(truths))
-        ref_smear = smear @ truths[ref_key] * xsec_scale
-        cov_norm, cov_shape = decompose_cov(cov, ref_smear)
         ax.stairs(
             np.diag(np.sqrt(cov_norm)) / widths, bins,
             fill=True, color='gray', alpha=0.3,
