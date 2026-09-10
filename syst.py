@@ -105,9 +105,22 @@ def calc_matrices(var_arr: np.ndarray, cv: np.ndarray) -> tuple[np.ndarray, np.n
 def decompose_cov(C: np.ndarray, h: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Decompose a covariance matrix into normalization and shape components.
 
-    The normalization component is the fully-correlated outer-product piece that
-    scales all bins proportionally. The shape component is the remainder, and
-    by construction has zero net normalization (``C_shape.sum() == 0``).
+    Implements the MiniBooNE/MicroBooNE three-way decomposition
+    (Schaevitz, MicroBooNE DocDB 5926) and returns norm+mixed as the
+    normalization component::
+
+        C_shape(i,j)  = C(i,j)
+                        - h[j] * row_i / N_T
+                        - h[i] * col_j / N_T
+                        + h[i]*h[j] * sum(C) / N_T²
+
+        C_norm(i,j)   = C(i,j) - C_shape(i,j)        [= C_norm_pure + C_mixed]
+
+    where ``row_i = sum_k C(i,k)``, ``col_j = sum_k C(k,j)``, and
+    ``N_T = sum(h)``.
+
+    ``C_shape`` has zero row *and* column sums (strictly orthogonal to the rate
+    direction), which is a stronger condition than ``C_shape.sum() == 0``.
 
     Parameters
     ----------
@@ -120,9 +133,9 @@ def decompose_cov(C: np.ndarray, h: np.ndarray) -> tuple[np.ndarray, np.ndarray]
     Returns
     -------
     C_norm : np.ndarray, shape (n, n)
-        Normalization covariance: ``outer(h, h) * sum(C) / sum(h)**2``.
+        Normalization covariance (norm + mixed terms). Use for the norm band.
     C_shape : np.ndarray, shape (n, n)
-        Shape covariance: ``C - C_norm``.
+        Shape covariance. Row and column sums are zero by construction.
 
     Notes
     -----
@@ -130,10 +143,18 @@ def decompose_cov(C: np.ndarray, h: np.ndarray) -> tuple[np.ndarray, np.ndarray]
     subtraction. This is expected and harmless for error-band plotting; use a
     pseudoinverse if you need to invert ``C_shape`` (e.g. for a chi-square).
     """
-    N = float(h.sum())
-    C_norm  = np.outer(h, h) * float(C.sum()) / N**2
-    C_shape = C - C_norm
-    return C_norm, C_shape
+    C    = np.asarray(C, dtype=float)
+    h    = np.asarray(h, dtype=float)
+    N_T  = float(h.sum())
+    rows = C.sum(axis=1)          # M_ik: row sums
+    cols = C.sum(axis=0)          # M_kj: column sums
+    M_kl = float(C.sum())         # sum of all elements
+    C_norm  = np.outer(h, h) * M_kl / N_T ** 2
+    C_mixed = (np.outer(rows, h) / N_T
+               + np.outer(h, cols) / N_T
+               - 2 * np.outer(h, h) * M_kl / N_T ** 2)
+    C_shape = C - C_norm - C_mixed
+    return C_norm + C_mixed, C_shape
 
 
 def _get_xsec_hists_inner(
