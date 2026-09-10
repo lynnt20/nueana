@@ -35,6 +35,7 @@ __all__ = [
     'plot_detvar',
     'plot_syst_category_breakdown',
     'plot_syst_breakdown',
+    'plot_syst_summary',
 ]
 
 from .analysis import (signal_dict, signal_categories, signal_categories_external,
@@ -114,11 +115,11 @@ def _annotate_below_legend(
         text,
         xy=(ann_x, ann_y),
         xycoords=ax.transAxes,
-        xytext=(0, -6),
+        xytext=(0, -2),
         textcoords='offset points',
         ha=ann_ha, va='top', fontsize=ann_fontsize,
         zorder=_TEXT_ZORDER,
-        bbox=dict(boxstyle='round,pad=0.2', facecolor='white', edgecolor='none', alpha=0.5),
+        bbox=dict(boxstyle='round,pad=0.2', facecolor='white', edgecolor='none', alpha=0.0),
     )
 
 
@@ -152,6 +153,93 @@ def _draw_step_band(
     err = np.append(frac_err[0], frac_err)
     kwargs.setdefault("step", "pre")
     ax.fill_between(bins, center - err, center + err, label=label, **kwargs)
+
+
+def _draw_ratio_panel(
+    ax_sub: plt.Axes,
+    bins: np.ndarray,
+    data_hist: np.ndarray,
+    data_err: np.ndarray,
+    mc_tot: np.ndarray,
+    mc_total_err: np.ndarray,
+    ratio_min: float,
+    ratio_max: float,
+    xlim: tuple[float, float] | None = None,
+) -> None:
+    """Draw the shared data/MC ratio panel: errorbars, MC-error band, y=1 line.
+
+    Zero-MC bins map to NaN for ratio/ratio_err (errorbar skips them) and 0.0
+    for the band width — NaN in the band would offset ``fill_between(step="pre")``
+    by one bin for all subsequent bins.
+    """
+    bin_centers = 0.5 * (bins[1:] + bins[:-1])
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="invalid value encountered in divide")
+        ratio      = np.where(mc_tot > 0, data_hist    / mc_tot, np.nan)
+        ratio_err  = np.where(mc_tot > 0, data_err     / mc_tot, np.nan)
+        mc_contrib = np.where(mc_tot > 0, mc_total_err / mc_tot, 0.0)
+
+    ax_sub.errorbar(bin_centers, ratio, yerr=ratio_err, lw=1.0,
+                    fmt='s', markersize=3, color='black', zorder=1e3)
+    _draw_step_band(ax_sub, bins, mc_contrib,
+                    color=mpl.colors.to_rgba("gray", 0.4), lw=0.0)
+    ax_sub.axhline(1, color='red', linestyle='--', linewidth=1, zorder=0)
+    ax_sub.set_ylim(ratio_min, ratio_max)
+    ax_sub.set_ylabel("Data/Pred")
+    if xlim is not None:
+        ax_sub.set_xlim(*xlim)
+
+
+def _ratio_annotation_lines(
+    data_hist: np.ndarray,
+    data_err: np.ndarray,
+    mc_tot: np.ndarray,
+    mc_cov: np.ndarray,
+    mc_stat_err_bin: np.ndarray,
+) -> list[str]:
+    """Build the shared "ΣData/Pred ± stat ± syst" and "χ²/ndf" annotation lines.
+
+    ``mc_cov`` must be the full scaled MC covariance, with the MC-stat term
+    already on the diagonal (``mc_stat_err_bin`` supplies the per-bin scaled
+    stat error, used to split stat from syst). This matches the invariant in
+    both call sites: ``plot_mc_data`` gets ``__total_cov__`` from ``plot_var``
+    (stat folded in), and ``plot_mc_data_ccbc`` passes ``total_cov`` (either
+    cov_ms_ms directly for the outputs path, or cov_ms_ms + diag(stat) for
+    the universe path).
+    """
+    nbins      = len(data_hist)
+    total_data = float(np.sum(data_hist))
+    total_mc   = float(np.sum(mc_tot))
+
+    lines: list[str] = []
+    if total_mc > 0:
+        total_ratio = total_data / total_mc
+        prop        = total_ratio / total_mc
+        data_stat   = np.sqrt(total_data) / total_mc
+        mc_stat     = np.sqrt(np.sum(mc_stat_err_bin ** 2)) * prop
+        stat_err    = np.sqrt(data_stat ** 2 + mc_stat ** 2)
+        syst_var    = max(0.0, float(np.sum(mc_cov)) - float(np.sum(mc_stat_err_bin ** 2)))
+        syst_err    = np.sqrt(syst_var) * prop
+        lines.append(
+            rf"$\Sigma$ Data/Pred = {total_ratio:.2f}"
+            rf" $\pm$ {stat_err:.2f} (stat.)"
+            rf" $\pm$ {syst_err:.2f} (syst.)"
+        )
+
+    counts_cov = np.diag(np.square(data_err)) + mc_cov
+    valid = np.isfinite(data_hist) & np.isfinite(mc_tot)
+    chi2  = np.nan
+    if np.count_nonzero(valid) > 0:
+        delta   = data_hist[valid] - mc_tot[valid]
+        cov_sel = counts_cov[np.ix_(valid, valid)]
+        try:
+            chi2 = float(delta @ np.linalg.pinv(cov_sel) @ delta)
+        except np.linalg.LinAlgError:
+            chi2 = np.nan
+    if np.isfinite(chi2):
+        p_str = f"{chi2_dist.sf(chi2, nbins):.3g}" if chi2_dist is not None else "N/A"
+        lines.append(rf"$\chi^2$/ndf = {chi2:.2f}/{nbins}, $p$ = {p_str}")
+    return lines
 
 
 def annotate_sbnd(ax, internal=True):
@@ -338,6 +426,7 @@ def plot_var(indf: pd.DataFrame,
     legend_kwargs   = _p.get('legend_kwargs', None)
     internal        = _p.get('internal', True)
     categories_kwarg = _p.get('categories', None)
+    err_band_label  = _p.get('err_band_label', None)
     if isinstance(indf, pd.DataFrame):
         indf = ensure_lexsorted(indf, axis=0)
         indf = ensure_lexsorted(indf, axis=1)
@@ -570,14 +659,16 @@ def plot_var(indf: pd.DataFrame,
             # When MCstat is folded into the covariance (SystematicsInput/Output),
             # stats_err is zero so combined reduces to systs_err unchanged.
             combined_err = np.sqrt(systs_err**2 + stats_err**2)
-            _band_label = ("MC stat.+syst.\n(GENIE+Flux+G4)"
-                           if _syst_source == 'reweight_only' else "MC stat.+syst.")
+            _band_label = err_band_label or (
+                "MC stat.+syst.\n(GENIE+Flux+G4)"
+                if _syst_source == 'reweight_only' else "MC stat.+syst."
+            )
             _draw_step_band(ax, bins, combined_err, center=steps[-1],
                             label=_band_label, **systs_options)
         else:
             # systs=None — stat error only.
             _draw_step_band(ax, bins, stats_err, center=steps[-1],
-                            label="MC stat.", **stats_options)
+                            label=err_band_label or "MC stat.", **stats_options)
 
     cut_line_zorder = ncategories + 2
     if cut_val is not None:
@@ -594,10 +685,10 @@ def plot_var(indf: pd.DataFrame,
     syst_dict['__mcstat_err__']       = _mcstat_err_annot if _mcstat_err_annot is not None else stats_err
 
     _var_str = var if isinstance(var, str) else '_'.join(var)
-    ax.set_xlabel(_var_str) if xlabel == "" else ax.set_xlabel(xlabel, fontsize=12)
-    ax.set_ylabel("Counts") if ylabel == "" else ax.set_ylabel(ylabel, fontsize=12)
+    ax.set_xlabel(_var_str) if xlabel == "" else ax.set_xlabel(xlabel)
+    ax.set_ylabel("Counts") if ylabel == "" else ax.set_ylabel(ylabel)
     ax.set_title (_var_str) if title  == "" else ax.set_title (title)
-    annotate_sbnd(ax, internal=internal)
+    # annotate_sbnd(ax, internal=internal)
     
     if bin_labels is not None:
         ax.set_xticks(bins)
@@ -665,7 +756,7 @@ def data_plot_overlay(df: pd.DataFrame,
     errors = np.sqrt(hist)
     bin_widths = np.diff(bins)
 
-    label = "data" 
+    label = "Data" 
     label += f" ({np.sum(hist,dtype=int):,})" if np.sum(hist) < 1e6 else f"({np.sum(hist):.2e})"
     
     if normalize:
@@ -683,6 +774,9 @@ def plot_mc_data(mc_df: pd.DataFrame,
                  bins: list[float] | np.ndarray,
                  bin_labels: list[str] | None = None,
                  figsize: tuple[int, int] = (7, 6),
+                 fig: plt.Figure | None = None,
+                 ax_main: plt.Axes | None = None,
+                 ax_sub: plt.Axes | None = None,
                  ratio_min: float = 0.0,
                  ratio_max: float = 2.0,
                  annot: bool = True,
@@ -709,7 +803,16 @@ def plot_mc_data(mc_df: pd.DataFrame,
     bin_labels : list of str, optional
         Custom tick labels placed at each bin edge on both axes.
     figsize : tuple, default (7, 6)
-        Figure size passed to ``plt.figure``.
+        Figure size passed to ``plt.figure``. Ignored when ``fig`` is provided.
+    fig : matplotlib.figure.Figure, optional
+        Pre-created figure. Must be supplied together with ``ax_main`` and
+        ``ax_sub`` to embed this plot in an existing layout. When any of the
+        three is None a new figure is created.
+    ax_main : matplotlib.axes.Axes, optional
+        Pre-created upper axes. The caller is responsible for having set
+        ``sharex=ax_main`` on ``ax_sub`` when constructing the axes.
+    ax_sub : matplotlib.axes.Axes, optional
+        Pre-created lower (ratio) axes.
     ratio_min, ratio_max : float, default (0.0, 2.0)
         y-axis limits for the ratio subplot.
     ylim_scale : float, default 1.5
@@ -742,10 +845,11 @@ def plot_mc_data(mc_df: pd.DataFrame,
     ratio_max  = _p.get('ratio_max', ratio_max)
     ylim_scale = _p.get('ylim_scale', 1.5)
     data_first = _p.get('data_first', data_first)
-    fig = plt.figure(figsize=figsize)
-    gs = GridSpec(2, 1, height_ratios=[6, 1], hspace=0.05)
-    ax_main = fig.add_subplot(gs[0])
-    ax_sub = fig.add_subplot(gs[1], sharex=ax_main)
+    if fig is None or ax_main is None or ax_sub is None:
+        fig = plt.figure(figsize=figsize)
+        gs = GridSpec(2, 1, height_ratios=[6, 1], hspace=0.05)
+        ax_main = fig.add_subplot(gs[0])
+        ax_sub = fig.add_subplot(gs[1], sharex=ax_main)
 
     normalize = _p.get('normalize', False)
     overflow  = _p.get('overflow', True)
@@ -756,6 +860,10 @@ def plot_mc_data(mc_df: pd.DataFrame,
     data_hist, data_err, data_plot = data_plot_overlay(**data_args)
 
     mc_kwargs = dict(kwargs)
+    _systs_kwarg = _p.get('systs', None)
+    if (isinstance(_systs_kwarg, SystematicsOutput) or
+            type(_systs_kwarg).__name__ == 'SystematicsOutput'):
+        mc_kwargs.setdefault('err_band_label', "MC+Cosmic\nTotal Uncertainty")
     if normalize:
         _mc_wt  = _get_weight_column(mc_df)
         _mc_raw = get_hist1d(
@@ -772,97 +880,38 @@ def plot_mc_data(mc_df: pd.DataFrame,
     mc_args = dict(indf=mc_df, var=var, bins=bins, ax=ax_main, config=config, **mc_kwargs)
 
     mc_bins, mc_steps, mc_err, mc_dict = plot_var(**mc_args)
-    
+
     xmin, xmax = ax_main.get_xlim()
-    
-    # plot the ratio
-    mc_tot = mc_steps[-1][1:]  # last step contains the total MC counts
+    nbins      = len(bins) - 1
+    mc_tot     = mc_steps[-1][1:]  # last step contains the total MC counts
 
-    with warnings.catch_warnings():
-        warnings.filterwarnings("ignore",message="invalid value encountered in divide")
-        # ratio is (data bin content) / (mc bin content)
-        ratio = data_hist / mc_tot
-        # error in ratio is just (data error) / (mc bin content)
-        ratio_err = data_err / mc_tot
-        # error in shading should just be (mc error) / (mc bin content)
-        # Use 0 for zero-MC bins: NaN here causes fill_between(step="pre") to
-        # offset the entire band one bin to the right for all subsequent bins.
-        mc_contribution = np.where(mc_tot > 0, mc_err / mc_tot, 0.0)
-
-    nbins = len(bins)-1
+    # MC covariance matrix — full 2D when cases 1/2 were used in plot_var,
+    # diagonal stat-only for case 3.
     mc_total_cov = mc_dict.get('__total_cov__') if isinstance(mc_dict, dict) else None
+    has_full_cov = isinstance(mc_total_cov, np.ndarray) and mc_total_cov.shape == (nbins, nbins)
+    mc_cov       = mc_total_cov if has_full_cov else np.diag(np.square(mc_err))
+    # __mcstat_err__ always holds the per-bin MC stat regardless of how systematics were computed.
+    _mc_st       = mc_dict.get('__mcstat_err__', mc_err) if isinstance(mc_dict, dict) else mc_err
 
-    bin_centers = 0.5 * (mc_bins[1:] + mc_bins[:-1])
+    _draw_ratio_panel(ax_sub, mc_bins, data_hist, data_err, mc_tot, mc_err,
+                      ratio_min, ratio_max, xlim=(xmin, xmax))
 
-    ax_sub.errorbar(bin_centers, ratio, yerr=ratio_err, fmt='s', markersize=3,color='black', zorder=1e3, label='Data/Pred ratio')
-    _draw_step_band(ax_sub, mc_bins, mc_contribution,
-                     color=mpl.colors.to_rgba("gray", alpha=0.4), lw=0.0, label='Pred err.')
-    
-    ax_sub.axhline(1, color='red', linestyle='--', linewidth=1, zorder=0,label="y=1.0")
-    ax_sub.set_xlim(xmin, xmax)
-    ax_sub.set_ylim(ratio_min, ratio_max)
-    ax_sub.set_ylabel("Data/Pred")
     # Move xlabel to ratio panel and suppress top-panel x-axis tick labels.
-    ax_sub.set_xlabel(ax_main.get_xlabel(), fontsize=12)
+    ax_sub.set_xlabel(ax_main.get_xlabel())
     ax_main.set_xlabel("")
     plt.setp(ax_main.get_xticklabels(), visible=False)
     ax_main.tick_params(axis='x', which='both', bottom=True, top=False)
-    # ax_sub.legend(loc='upper center', bbox_to_anchor=(0.5, 1.4),
-                #   ncol=3, fontsize='small', frameon=False)
 
     cut_val = _p.get('cut_val', None)
     if cut_val is not None:
         for cut in cut_val:
-            # ax_main.axvline(cut, color='black', linestyle='--', linewidth=2, alpha=0.5, zorder=1e2)
-            ax_sub.axvline (cut, color='black', linestyle='--', linewidth=2, alpha=0.5, zorder=1e2)
-
-    total_data = np.sum(data_hist)
-    total_mc   = np.sum(mc_tot)
-    total_ratio = total_data / total_mc
-
-    # MC covariance matrix — full 2D when cases 1/2 were used in plot_var,
-    # diagonal stat-only for case 3.
-    has_full_cov = isinstance(mc_total_cov, np.ndarray) and mc_total_cov.shape == (nbins, nbins)
-    mc_cov = mc_total_cov if has_full_cov else np.diag(np.square(mc_err))
-
-    # Combined covariance for chi-sq: data (Poisson diagonal) + MC.
-    data_cov   = np.diag(np.square(data_err))
-    counts_cov = data_cov + mc_cov
-
-    # Integrated ratio uncertainty.
-    # Cases 1 & 2: propagate full covariance — sigma_mc = sqrt(sum(mc_cov)) * R / total_mc.
-    # Case 3: same formula, but mc_cov is diagonal so sum(mc_cov) = sum of stat variances.
-    total_ratio_data_err = np.sqrt(total_data) / total_mc
-
-    # Separate stat (data + MC stat) from syst for the annotation.
-    # __mcstat_err__ always holds the per-bin MC stat regardless of how systematics were computed.
-    _mc_st = mc_dict.get('__mcstat_err__', mc_err) if isinstance(mc_dict, dict) else mc_err
-    mcstat_ratio_err     = np.sqrt(np.sum(_mc_st ** 2)) * (total_ratio / total_mc)
-    total_ratio_stat_err = np.sqrt(total_ratio_data_err**2 + mcstat_ratio_err**2)
-    syst_cov_sum         = max(0.0, np.sum(mc_cov) - np.sum(_mc_st ** 2))
-    total_ratio_syst_err = np.sqrt(syst_cov_sum) * (total_ratio / total_mc)
-
-    total_ratio_mc_err = np.sqrt(np.sum(mc_cov)) * (total_ratio / total_mc)
-    total_ratio_err    = np.sqrt(total_ratio_data_err**2 + total_ratio_mc_err**2)
-
-    valid = np.isfinite(data_hist) & np.isfinite(mc_tot)
-    ndf  = nbins
-    chi2 = np.nan
-    if np.count_nonzero(valid) > 0:
-        delta   = data_hist[valid] - mc_tot[valid]
-        cov_sel = counts_cov[np.ix_(valid, valid)]
-        try:
-            chi2 = float(delta.T @ np.linalg.pinv(cov_sel) @ delta)
-        except np.linalg.LinAlgError:
-            chi2 = np.nan
+            ax_sub.axvline(cut, color='black', linestyle='--', linewidth=2, alpha=0.5, zorder=1e2)
 
     if annot:
-        ann_lines = [rf"$\Sigma$ Data/Pred = {total_ratio:.2f} $\pm$ {total_ratio_stat_err:.2f} (stat.) $\pm$ {total_ratio_syst_err:.2f} (syst.)"]
-        if np.isfinite(chi2):
-            p_str = f"{chi2_dist.sf(chi2, ndf):.3g}" if chi2_dist is not None else "N/A"
-            ann_lines.append(rf"$\chi^2$/ndf = {chi2:.2f}/{ndf}, $p$ = {p_str}")
-        _legend_loc = str((_p.get('legend_kwargs') or {}).get('loc', '')).lower()
-        _annotate_below_legend(fig, ax_main, "\n".join(ann_lines), legend_loc=_legend_loc)
+        ann_lines = _ratio_annotation_lines(data_hist, data_err, mc_tot, mc_cov, _mc_st)
+        if ann_lines:
+            _legend_loc = str((_p.get('legend_kwargs') or {}).get('loc', '')).lower()
+            _annotate_below_legend(fig, ax_main, "\n".join(ann_lines), legend_loc=_legend_loc)
 
     if bin_labels is not None:
         ax_main.set_xticks(bins)
@@ -883,7 +932,7 @@ def plot_mc_data(mc_df: pd.DataFrame,
         _leg_kw.update(_p.get('legend_kwargs') or {})
         _reorder_legend_data_first(ax_main, _leg_kw)
 
-    annotate_sbnd(ax_main, internal=_p.get('internal', True))
+    # annotate_sbnd(ax_main, internal=_p.get('internal', True))
 
     if savefig!="":
         plt.savefig(savefig,bbox_inches='tight')
@@ -899,12 +948,12 @@ def plot_mc_data_ccbc(
     var: str | tuple,
     bins: np.ndarray,
     side_var: str | tuple,
+    scale: float,
     ccbc_cov: dict | None = None,
     allowed_keys: tuple = ("GENIE", "Flux", "Geant4", "MCstat"),
     Ps_output: SystematicsOutput | None = None,
     Bs_output: SystematicsOutput | None = None,
     nc_output: SystematicsOutput | None = None,
-    scale: float = 1.0,
     overflow: bool = True,
     figsize: tuple[int, int] = (7, 6),
     fig: plt.Figure | None = None,
@@ -955,6 +1004,11 @@ def plot_mc_data_ccbc(
         Shared bin edges for both the signal region and sideband.
     side_var : str or tuple
         Variable to histogram in the sideband DataFrames.
+    scale : float
+        POT normalization factor applied to all MC histograms and covariances
+        so they are in the same units as the data (``data_pot / mcbnb_pot``).
+        Required — there is no safe default since omitting it would silently
+        compare MC in mcbnb-POT units against data in data-POT units.
     ccbc_cov : dict, optional
         Pre-computed output of :func:`~nueana.ccbc.ccbc_cov_from_universes` or
         :func:`~nueana.ccbc.ccbc_cov_from_outputs`. When supplied, no CCBC
@@ -978,9 +1032,6 @@ def plot_mc_data_ccbc(
     nc_output : SystematicsOutput, optional
         Full systematics for the sideband (control-region) sample
         (e.g. ``select_region='control'``).
-    scale : float, default 1.0
-        Multiplicative scale applied to all histograms and covariances
-        (use ``projected_pot / mcbnb_pot`` to move onto a target POT).
     overflow : bool, default True
         Fold out-of-range values into edge bins.
     fig : matplotlib.figure.Figure, optional
@@ -1044,14 +1095,16 @@ def plot_mc_data_ccbc(
 
     # Build CCBC covariance — reuse cached dict if supplied; otherwise compute from
     # outputs (full syst) or universe columns in mc_df (GENIE+Flux+G4+MCstat only).
+    # ccbc_cov functions scale the covariances to data_pot² units internally.
     _data_nc_raw = get_hist1d(data=side_data_df[side_var], bins=bins, overflow=overflow)
-    data_stat_nc = np.diag(_data_nc_raw / scale)
+    data_stat_nc = np.diag(_data_nc_raw)
     if ccbc_cov is None:
         if _use_outputs:
             ccbc_cov = ccbc_cov_from_outputs(
                 Ps_output, Bs_output, nc_output,
                 allowed_keys=allowed_keys,
                 data_stat_nc=data_stat_nc,
+                scale=scale,
             )
         else:
             from .syst import get_syst_hists
@@ -1063,21 +1116,20 @@ def plot_mc_data_ccbc(
                 weights=side_mc_df[_side_weight_col] if _side_weight_col else None,
                 bins=bins, overflow=overflow,
             )
-            # data_stat_nc must be in mcbnb_pot units (same as cov_nc_nc).
-            # Raw data counts are at data_pot; dividing by scale converts to mcbnb_pot.
             ccbc_cov = ccbc_cov_from_universes(
                 syst_ps_h, cv_ps,
                 syst_bs_h, cv_bs,
                 syst_nc_h, cv_nc,
                 allowed_keys=allowed_keys,
                 data_stat_nc=data_stat_nc,
+                scale=scale,
             )
 
-    # Pass data in mcbnb_pot units so (data_nc - cv_nc) is a meaningful residual.
-    # constrained_bkg is returned in mcbnb_pot units; bkg_hist = constrained_bkg * scale
-    # below brings it onto the target POT, consistent with sig_hist = cv_ps * scale.
-    data_nc = get_hist1d(data=side_data_df[side_var], bins=bins, overflow=overflow)
-    constrained_bkg = get_constrained_background(ccbc_cov, data_nc / scale)
+    # cv_bs/cv_nc in ccbc_cov are already in data_pot units; pass raw data counts
+    # directly so (data_nc - cv_nc) is a meaningful residual.  The returned
+    # constrained_bkg is in data_pot units — no further * scale needed.
+    constrained_bkg = get_constrained_background(ccbc_cov, _data_nc_raw)
+    print(f"Constrained background integral: {np.sum(constrained_bkg):.2f} events")
 
     # MC stat variance (sum of w^2 per bin) for the combined stack.
     mc_stat_var = get_hist1d(
@@ -1086,10 +1138,10 @@ def plot_mc_data_ccbc(
         bins=bins, overflow=overflow,
     )
 
-    # Full covariance: when using outputs, MCstat is already incorporated via
-    # rate_syst_dict, so cov_ms_ms is the complete covariance. For the universe
-    # path (systs=True), add diagonal MC stat separately.
-    cov_ms_ms = np.asarray(ccbc_cov["cov_ms_ms"]) * scale ** 2
+    # cov_ms_ms is already in data_pot² units.  For the outputs path, MCstat is
+    # incorporated via rate_syst_dict; for the universe path add it separately
+    # (mc_stat_var is in mcbnb_pot² → multiply by scale²).
+    cov_ms_ms = np.asarray(ccbc_cov["cov_ms_ms"])
     if _use_outputs:
         total_cov = cov_ms_ms
     else:
@@ -1107,7 +1159,7 @@ def plot_mc_data_ccbc(
     nbins  = len(bins) - 1
 
     sig_hist = cv_ps * scale
-    bkg_hist = constrained_bkg * scale
+    bkg_hist = constrained_bkg
 
     def _fmt_count(n):
         return f" ({int(n):,})" if n < 1e6 else f" ({n:.2e})"
@@ -1134,7 +1186,7 @@ def plot_mc_data_ccbc(
                          edgecolor=mpl.colors.to_rgba(signal_color, 1.0),
                          lw=1.5, label=signal_label)
 
-    _err_label = ("MC+Offbeam\nTotal Uncertainty" if _use_outputs
+    _err_label = ("MC+Cosmic\nTotal Uncertainty" if _use_outputs
                   else "MC stat.+syst.\n(GENIE+Flux+G4)")
     _draw_step_band(ax_main, bins, total_err, center=tot_step,
                     color=mpl.colors.to_rgba("gray", 0.75),
@@ -1148,27 +1200,15 @@ def plot_mc_data_ccbc(
     data_count_label = (f" ({int(np.sum(data_hist)):,})" if np.sum(data_hist) < 1e6
                         else f" ({np.sum(data_hist):.2e})")
     ax_main.errorbar(bin_centers, data_hist, yerr=data_err,
-                     fmt='.', color='black', zorder=1e3,
+                     fmt='.', color='black', zorder=1e3,lw=1.0,
+                     markersize=5,
                      label="Data" + data_count_label)
 
     # Ratio panel.
-    mc_tot = (sig_hist + bkg_hist)
-    with warnings.catch_warnings():
-        warnings.filterwarnings("ignore", message="invalid value encountered in divide")
-        ratio      = np.where(mc_tot > 0, data_hist / mc_tot, np.nan)
-        ratio_err  = np.where(mc_tot > 0, data_err  / mc_tot, np.nan)
-        mc_contrib = np.where(mc_tot > 0, total_err / mc_tot, 0.0)
-
-    ax_sub.errorbar(bin_centers, ratio, yerr=ratio_err,
-                    fmt='s', markersize=3, color='black', zorder=1e3)
-    _draw_step_band(ax_sub, bins, mc_contrib,
-                    color=mpl.colors.to_rgba("gray", 0.4), lw=0.0)
-    ax_sub.axhline(1, color='red', linestyle='--', linewidth=1, zorder=0)
-    ax_sub.set_ylim(ratio_min, ratio_max)
-    ax_sub.set_ylabel("Data/Pred")
-
+    mc_tot     = sig_hist + bkg_hist
     xmin, xmax = ax_main.get_xlim()
-    ax_sub.set_xlim(xmin, xmax)
+    _draw_ratio_panel(ax_sub, bins, data_hist, data_err, mc_tot, total_err,
+                      ratio_min, ratio_max, xlim=(xmin, xmax))
 
     if cut_val is not None:
         for cut in cut_val:
@@ -1176,40 +1216,16 @@ def plot_mc_data_ccbc(
             ax_sub.axvline (cut, lw=2, color="black", linestyle="--", alpha=0.5, zorder=1e2)
 
     # Compute annotation values before drawing legend (no canvas ops yet).
+    # total_cov already includes the MC stat term on the diagonal (added
+    # explicitly on the universe path, folded in via rate_syst_dict on the
+    # outputs path), so _ratio_annotation_lines can split stat vs syst
+    # uniformly using the scaled per-bin stat error.
+    ann_lines: list[str] = []
     if annot:
-        total_data  = np.sum(data_hist)
-        total_mc    = np.sum(mc_tot)
-        total_ratio = total_data / total_mc if total_mc > 0 else np.nan
-        data_cov    = np.diag(np.square(data_err))
-        counts_cov  = data_cov + total_cov
-        valid = np.isfinite(data_hist) & np.isfinite(mc_tot)
-        chi2  = np.nan
-        if np.count_nonzero(valid) > 0:
-            delta   = data_hist[valid] - mc_tot[valid]
-            cov_sel = counts_cov[np.ix_(valid, valid)]
-            try:
-                chi2 = float(delta @ np.linalg.pinv(cov_sel) @ delta)
-            except np.linalg.LinAlgError:
-                pass
-        ann_lines = []
-        if np.isfinite(total_ratio) and total_mc > 0:
-            _prop = total_ratio / total_mc   # d(ratio)/d(MC) propagation factor
-            _data_stat_err  = np.sqrt(total_data) / total_mc
-            _mc_stat_err    = np.sqrt(np.sum(mc_stat_var)) * scale * _prop
-            _ratio_stat_err = np.sqrt(_data_stat_err ** 2 + _mc_stat_err ** 2)
-            # For outputs path cov_ms_ms includes MCstat; subtract it to get syst-only.
-            _syst_sum = float(np.sum(cov_ms_ms))
-            if _use_outputs:
-                _syst_sum = max(0.0, _syst_sum - float(np.sum(mc_stat_var)) * scale ** 2)
-            _ratio_syst_err = np.sqrt(max(0.0, _syst_sum)) * _prop
-            ann_lines.append(
-                rf"$\Sigma$ Data/Pred = {total_ratio:.4f}"
-                rf" $\pm$ {_ratio_stat_err:.2f} (stat.)"
-                rf" $\pm$ {_ratio_syst_err:.2f} (syst.)"
-            )
-        if np.isfinite(chi2):
-            p_str = (f"{chi2_dist.sf(chi2, nbins):.3g}" if chi2_dist is not None else "N/A")
-            ann_lines.append(rf"$\chi^2$/ndf = {chi2:.2f}/{nbins}, $p$ = {p_str}")
+        mc_stat_err_bin = np.sqrt(mc_stat_var) * scale
+        ann_lines = _ratio_annotation_lines(
+            data_hist, data_err, mc_tot, total_cov, mc_stat_err_bin,
+        )
 
     _var_str = var if isinstance(var, str) else '_'.join(str(v) for v in var)
     ax_sub.set_xlabel(_var_str if xlabel == "" else xlabel,)# fontsize=12)
@@ -1318,6 +1334,8 @@ def plot_detvar(
 
     ax_main.stairs(cv_hist, bins, color='black', lw=1.5, label='CV')
     colors = plt.rcParams['axes.prop_cycle'].by_key()['color']
+    norm_lines = []
+    cv_total = np.sum(cv_hist)
     for i, dv_hist in enumerate(dv_hists):
         label = f'DV {i}' if len(dv_hists) > 1 else 'DV'
         color = colors[i % len(colors)]
@@ -1325,12 +1343,16 @@ def plot_detvar(
         with np.errstate(invalid='ignore', divide='ignore'):
             ratio = np.where(cv_hist > 0, dv_hist / cv_hist, np.nan)
         ax_ratio.stairs(ratio, bins, color=color, lw=1.5, linestyle='--')
+        if cv_total > 0:
+            norm_ratio = np.sum(dv_hist) / cv_total
+            prefix = f'DV {i}/CV' if len(dv_hists) > 1 else 'DV/CV'
+            norm_lines.append(f"{prefix}: {norm_ratio:.4f}")
 
     ax_ratio.axhline(1.0, color='black', lw=1)
     ax_ratio.set_ylim(ratio_min, ratio_max)
     ax_ratio.set_ylabel("DV / CV")
     if xlabel:
-        ax_ratio.set_xlabel(xlabel,fontsize=12)
+        ax_ratio.set_xlabel(xlabel)
 
     xmin, xmax = ax_main.get_xlim()
     ax_ratio.set_xlim(xmin, xmax)
@@ -1339,6 +1361,8 @@ def plot_detvar(
     ax_main.set_title(key)
     ax_main.legend()
     # annotate_sbnd(ax_main, internal=internal)
+    if norm_lines:
+        _annotate_below_legend(fig, ax_main, "\n".join(norm_lines))
 
     if bin_labels is not None:
         ax_main.set_xticks(bins)
@@ -1363,6 +1387,75 @@ def _combine_syst_uncertainties(syst_df: pd.DataFrame) -> np.ndarray:
     else:
         unc_values = np.stack(syst_df['unc_diag'].to_numpy())
     return np.sqrt(np.sum(np.square(unc_values), axis=0))
+
+
+# ---------------------------------------------------------------------------
+# Shared scaffolding helpers for plot_syst_category_breakdown / _breakdown / _summary
+# ---------------------------------------------------------------------------
+
+def _make_syst_axes(
+    n: int,
+    figsize: tuple[int, int] | None = None,
+) -> tuple[plt.Figure, np.ndarray]:
+    """Create a 1×n grid of syst-plot axes (dpi=300, wspace=0.3)."""
+    if figsize is None:
+        figsize = (5 * n, 4)
+    fig, axes = plt.subplots(1, n, figsize=figsize, dpi=300)
+    if n == 1:
+        axes = np.array([axes])
+    plt.subplots_adjust(wspace=0.3)
+    return fig, axes
+
+
+def _unpack_syst_item(
+    item: tuple,
+) -> tuple:
+    """Unpack a 3- or 4-tuple ``(syst_output, bins, xlabel[, bin_labels])``."""
+    syst_output = item[0]
+    bins        = item[1]
+    xlabel      = item[2]
+    bin_labels  = item[3] if len(item) > 3 else None
+    return syst_output, bins, xlabel, bin_labels
+
+
+def _select_syst_df(
+    syst_output,
+    xsec: bool,
+) -> tuple[pd.DataFrame, np.ndarray]:
+    """Return ``(syst_df, cv_hist)`` from a SystematicsOutput, choosing rate vs xsec."""
+    if xsec:
+        if not syst_output.has_xsec:
+            raise ValueError(
+                "SystematicsOutput does not contain xsec results; "
+                "recompute with xsec_inputs set."
+            )
+        return syst_output.xsec_syst_df, np.asarray(syst_output.xsec_hist_cv)
+    return syst_output.rate_syst_df, np.asarray(syst_output.rate_hist_cv)
+
+
+def _finalize_syst_axis(
+    ax: plt.Axes,
+    bins: np.ndarray,
+    xlabel: str,
+    xsec: bool,
+    bin_labels: list[str] | None,
+    region_label: str | None,
+) -> None:
+    """Apply shared axis decorations for the syst-plot family."""
+    ax.set_xlabel(xlabel)
+    ax.set_ylabel(
+        "Uncertainty on the Cross Section [%]"
+        if xsec else "Uncertainty on the Event Rate [%]"
+    )
+    ax.set_ylim(0, 35)
+    ax.set_xticks(bins)
+    if bin_labels is not None:
+        ax.set_xticklabels(bin_labels)
+    if region_label is not None:
+        ax.annotate(
+            text=region_label, xy=(0.02, 0.925), xycoords='axes fraction',
+            fontweight='bold', alpha=0.5,
+        )
 
 
 def plot_syst_category_breakdown(
@@ -1409,32 +1502,17 @@ def plot_syst_category_breakdown(
         ``cats_per_var`` and ``cat_sums_per_var`` are lists (one per variable)
         of grouped uncertainty arrays and normalisation sums.
     """
-    n = len(syst_vars)
-    if figsize is None:
-        figsize = (5 * n, 4)
+    fig, axes = _make_syst_axes(len(syst_vars), figsize)
 
-    fig, axes = plt.subplots(1, n, figsize=figsize)
-    if n == 1:
-        axes = np.array([axes])
-    plt.subplots_adjust(wspace=0.3)
-
-    cats_per_var = []
+    cats_per_var     = []
     cat_sums_per_var = []
 
     for ax, item in zip(axes, syst_vars):
-        syst_output, bins, xlabel = item[0], item[1], item[2]
-        bin_labels = item[3] if len(item) > 3 else None
-        if xsec:
-            if not syst_output.has_xsec:
-                raise ValueError("SystematicsOutput does not contain xsec results; recompute with xsec_inputs set.")
-            syst_df = syst_output.xsec_syst_df
-            cv_hist = np.asarray(syst_output.xsec_hist_cv)
-        else:
-            syst_df = syst_output.rate_syst_df
-            cv_hist = np.asarray(syst_output.rate_hist_cv)
+        syst_output, bins, xlabel, bin_labels = _unpack_syst_item(item)
+        syst_df, cv_hist = _select_syst_df(syst_output, xsec)
 
         _display_pot = getattr(syst_output, 'data_pot', None) or projected_pot
-        pot_scale = _display_pot / syst_output.mcbnb_pot
+        pot_scale    = _display_pot / syst_output.mcbnb_pot
 
         if show_cv:
             plt.subplots_adjust(wspace=0.5)
@@ -1442,31 +1520,27 @@ def plot_syst_category_breakdown(
             ax_cv = ax.twinx()
             ax_cv.stairs(cv_counts, bins, fill=True, alpha=0.25, color='steelblue', lw=0)
             ax_cv.set_ylim(bottom=0, top=np.max(cv_counts) * 1.25)
-            pot_label = f"{_display_pot:.3g}"
-            ax_cv.set_ylabel(f"Predicted Events ({pot_label} POT)", color='steelblue', alpha=0.7, fontsize=10)
+            ax_cv.set_ylabel(f"Predicted Events ({_display_pot:.3g} POT)", color='steelblue', alpha=0.7)
             ax_cv.tick_params(axis='y', labelcolor='steelblue')
             ax_cv.set_zorder(ax.get_zorder() - 1)
             ax.set_facecolor('none')
 
-        cat    = syst_df.sort_values('unc_norm').groupby(group_by)['unc_diag'].apply(_combine_syst_uncertainties)
-        sums   = syst_df.groupby(group_by)['unc_norm'].apply(lambda s: float(np.sqrt(np.sum(s**2))))
+        cat  = syst_df.sort_values('unc_norm').groupby(group_by)['unc_diag'].apply(_combine_syst_uncertainties)
+        sums = syst_df.groupby(group_by)['unc_norm'].apply(lambda s: float(np.sqrt(np.sum(s**2))))
         cats_per_var.append(cat)
         cat_sums_per_var.append(sums)
 
         for category in category_dict.keys():
             if category not in cat.index:
                 continue
-            style = category_dict[category]
+            style  = category_dict[category]
             _label = (f"Data statistics\n[{_display_pot:.3g} POT]"
                       if category == 'Datastat' else style['label'])
             ax.stairs(
-                cat[category] * 100,
-                bins,
-                lw=1.8,
-                linestyle=style['line'],
+                cat[category] * 100, bins,
+                lw=1.8, linestyle=style['line'],
                 label=f"{_label} ({sums.get(category, 0.):.1%})",
-                color=style['color'],
-                alpha=0.8,
+                color=style['color'], alpha=0.8,
             )
 
         tot = _combine_syst_uncertainties(syst_df)
@@ -1474,15 +1548,7 @@ def plot_syst_category_breakdown(
         if tot.size:
             ax.stairs(tot * 100, bins, lw=2, color='black', label=f'Total ({total_sum:.1%})')
 
-        ax.set_xlabel(xlabel,fontsize=12)
-        _ylabel = "Uncertainty on the Cross Section [%]" if xsec else "Uncertainty on the Event Rate [%]"
-        ax.set_ylabel(_ylabel)
-        ax.set_ylim(0, 35)
-        ax.set_xticks(bins)
-        if bin_labels is not None:
-            ax.set_xticklabels(bin_labels)
-        ax.annotate(text=region_label, xy=(0.02, 0.925), xycoords='axes fraction',
-                    fontsize=11, fontweight='bold', alpha=0.5)
+        _finalize_syst_axis(ax, bins, xlabel, xsec, bin_labels, region_label)
 
     axes[-1].legend(bbox_to_anchor=(1.05, 1), loc='upper left',
                     title="Uncertainty Sources (Normalization %)")
@@ -1540,28 +1606,15 @@ def plot_syst_breakdown(
     -------
     fig, axes
     """
-    n = len(syst_vars)
-    if figsize is None:
-        figsize = (5 * n, 4)
-
     _style_key = subcategory if (subcategory is not None and subcategory in category_dict) else category
     this_color = category_dict[_style_key]['color']
     this_label = category_dict[_style_key]['label']
 
-    fig, axes = plt.subplots(1, n, figsize=figsize)
-    if n == 1:
-        axes = np.array([axes])
-    plt.subplots_adjust(wspace=0.3)
+    fig, axes = _make_syst_axes(len(syst_vars), figsize)
 
     for ax, item in zip(axes, syst_vars):
-        syst_output, bins, xlabel = item[0], item[1], item[2]
-        bin_labels = item[3] if len(item) > 3 else None
-        if xsec:
-            if not syst_output.has_xsec:
-                raise ValueError("SystematicsOutput does not contain xsec results; recompute with xsec_inputs set.")
-            syst_df = syst_output.xsec_syst_df
-        else:
-            syst_df = syst_output.rate_syst_df
+        syst_output, bins, xlabel, bin_labels = _unpack_syst_item(item)
+        syst_df, _ = _select_syst_df(syst_output, xsec)
 
         if subcategory is not None:
             this_df = syst_df[syst_df.subcategory == subcategory].sort_values('unc_norm', ascending=False)
@@ -1576,45 +1629,171 @@ def plot_syst_breakdown(
                 .index
             )
             for subcat in subcat_order:
-                group = this_df[this_df['subcategory'] == subcat]
+                group    = this_df[this_df['subcategory'] == subcat]
                 style    = category_dict.get(subcat, category_dict.get(category, {}))
                 unc_sum  = float(np.sqrt(np.sum(group['unc_norm'] ** 2)))
                 combined = _combine_syst_uncertainties(group)
                 if combined.size:
                     ax.stairs(
-                        combined * 100,
-                        bins,
-                        lw=2.0,
-                        linestyle=style.get('line', '--'),
+                        combined * 100, bins,
+                        lw=2.0, linestyle=style.get('line', '--'),
                         color=style.get('color', None),
                         label=f"{style.get('label', subcat)} ({unc_sum:.1%})",
                     )
         else:
             for _, row in this_df.iterrows():
                 ax.stairs(
-                    row.unc_diag * 100,
-                    bins,
-                    lw=1.5,
+                    row.unc_diag * 100, bins,
+                    lw=1.5, alpha=0.5,
                     label=row.key + f" ({row['unc_norm']:.1%})" if row.top5 else "",
-                    alpha=0.5,
                 )
 
-        tot = _combine_syst_uncertainties(this_df)
+        tot     = _combine_syst_uncertainties(this_df)
         tot_sum = float(np.sqrt(np.sum(this_df['unc_norm'] ** 2)))
         if tot.size:
             ax.stairs(tot * 100, bins, lw=2, color=this_color,
                       label=f'Total {this_label} ({tot_sum:.1%})')
 
-        ax.set_xlabel(xlabel)
-        _ylabel = "Uncertainty on the Cross Section [%]" if xsec else "Uncertainty on the Event Rate [%]"
-        ax.set_ylabel(_ylabel)
-        ax.set_ylim(0, 35)
-        ax.set_xticks(bins)
-        if bin_labels is not None:
-            ax.set_xticklabels(bin_labels)
-        ax.legend(title='top 5 sources', fontsize=9)
-        if region_label is not None:
-            ax.annotate(text=region_label, xy=(0.02, 0.925), xycoords='axes fraction',
-                        fontsize=11, fontweight='bold', alpha=0.5)
+        _finalize_syst_axis(ax, bins, xlabel, xsec, bin_labels, region_label)
+        ax.legend(title='top 5 sources')
+
+    return fig, axes
+
+
+def plot_syst_summary(
+    syst_vars: list[tuple],
+    category_dict: dict,
+    datastat_key: str = 'Datastat',
+    region_label: str | None = None,
+    figsize: tuple[int, int] | None = None,
+    xsec: bool = False,
+    show_categories: bool = False,
+    projected_pot: float = 1e20,
+    ccbc_constrained: list[np.ndarray | None] | None = None,
+    ccbc_norm: list[float | None] | None = None,
+    ccbc_label: str = "Total (constr.)",
+) -> tuple[plt.Figure, np.ndarray]:
+    """Plot total syst, data stat, and combined total uncertainty for any number of variables.
+
+    Produces one panel per variable with three summary lines:
+
+    - **Total systematics** — quadrature sum of all rows except ``datastat_key``.
+    - **Data statistics** — quadrature sum of the ``datastat_key`` rows only.
+    - **Total** — quadrature sum of all rows (stat + syst).
+
+    Parameters
+    ----------
+    syst_vars : list of tuple
+        One entry per variable, each a 3- or 4-tuple:
+        ``(SystematicsOutput, bins, xlabel)`` or
+        ``(SystematicsOutput, bins, xlabel, bin_labels)``.
+    category_dict : dict
+        Mapping of category name → style dict (``color``, ``label``, ``line``).
+        Used to style the ``datastat_key`` line and, when ``show_categories=True``,
+        the per-category overlay lines.
+    datastat_key : str, default ``'Datastat'``
+        The ``category`` value in ``syst_df`` that represents data statistics.
+    region_label : str, optional
+        Text stamped in the corner of each subplot.
+    figsize : tuple, optional
+        Figure size. Defaults to ``(5 * n_vars, 4)``.
+    xsec : bool, default False
+        If True, use ``xsec_syst_df`` instead of ``rate_syst_df``.
+    show_categories : bool, default False
+        If True, overlay a thin line per category (excluding ``datastat_key``,
+        which is always drawn as the dedicated data-stat line) underneath the
+        three summary lines, using styles from ``category_dict``.
+    projected_pot : float, default 1e20
+        POT displayed in the data-stat legend label when ``SystematicsOutput``
+        has no ``data_pot`` set (i.e. when a projected estimate was used).
+        When ``data_pot`` is set on the output the real data POT is used instead.
+    ccbc_constrained : list of ndarray or None, optional
+        Per-variable fractional uncertainty arrays (values in [0, 1]) from a
+        CCBC constraint. Must have the same length as ``syst_vars``; use ``None``
+        entries to skip a panel. Each array must have ``len(bins) - 1`` elements.
+    ccbc_norm : list of float or None, optional
+        Per-variable scalar norm uncertainties (values in [0, 1]) appended to
+        the legend label as a percentage, e.g. ``0.052`` → ``(5.2%)``. Use
+        ``None`` entries to omit the percentage for that panel.
+    ccbc_label : str, default ``"Total (constr.)"``
+        Legend label for the CCBC constrained line.
+
+    Returns
+    -------
+    fig, axes
+    """
+    fig, axes = _make_syst_axes(len(syst_vars), figsize)
+
+    for i, (ax, item) in enumerate(zip(axes, syst_vars)):
+        syst_output, bins, xlabel, bin_labels = _unpack_syst_item(item)
+        syst_df, _ = _select_syst_df(syst_output, xsec)
+
+        # POT for the data-stat label: real data POT if available, otherwise projected.
+        _display_pot  = syst_output.data_pot or projected_pot
+        syst_mask     = syst_df['category'] != datastat_key
+        syst_rows     = syst_df[syst_mask]
+        datastat_rows = syst_df[~syst_mask]
+
+        # Optional per-category overlay (thin, behind summary lines).
+        # datastat_key is excluded here — it is always drawn as the dedicated line below.
+        if show_categories:
+            for cat_name, group in syst_rows.groupby('category'):
+                if cat_name not in category_dict:
+                    continue
+                style    = category_dict[cat_name]
+                unc_sum  = float(np.sqrt(np.sum(group['unc_norm'] ** 2)))
+                combined = _combine_syst_uncertainties(group)
+                if combined.size:
+                    ax.stairs(
+                        combined * 100, bins,
+                        lw=1.2, linestyle=style.get('line', '-'),
+                        color=style.get('color', None), alpha=0.5,
+                        label=f"{style['label']} ({unc_sum:.1%})",
+                    )
+
+        # Total systematics line (all but data stat).
+        if not syst_rows.empty:
+            tot_syst     = _combine_syst_uncertainties(syst_rows)
+            tot_syst_sum = float(np.sqrt(np.sum(syst_rows['unc_norm'] ** 2)))
+            ax.stairs(
+                tot_syst * 100, bins,
+                lw=2.0, linestyle='-.', color='steelblue',
+                label=f"Total syst. ({tot_syst_sum:.1%})",
+            )
+
+        # Data statistics line.
+        # Label is built from _display_pot (not from category_dict['label'], which may have
+        # a hardcoded POT string baked in) — same convention as plot_syst_category_breakdown.
+        if not datastat_rows.empty:
+            _ds_style  = category_dict.get(datastat_key, {})
+            ds_unc     = _combine_syst_uncertainties(datastat_rows)
+            ds_unc_sum = float(np.sqrt(np.sum(datastat_rows['unc_norm'] ** 2)))
+            ax.stairs(
+                ds_unc * 100, bins,
+                lw=2.0, linestyle=_ds_style.get('line', ':'), color=_ds_style.get('color', 'C3'),
+                label=f"Data statistics\n[{_display_pot:.3g} POT] ({ds_unc_sum:.1%})",
+            )
+
+        # Total (stat + syst) line.
+        tot_all     = _combine_syst_uncertainties(syst_df)
+        tot_all_sum = float(np.sqrt(np.sum(syst_df['unc_norm'] ** 2)))
+        if tot_all.size:
+            _total_color = 'dimgray' if ccbc_constrained is not None else 'black'
+            ax.stairs(
+                tot_all * 100, bins,
+                lw=2.5, linestyle='-', color=_total_color,
+                label=f"Total ({tot_all_sum:.1%})",
+            )
+
+        # Optional CCBC constrained total syst overlay.
+        if ccbc_constrained is not None:
+            _ccbc_arr = ccbc_constrained[i]
+            if _ccbc_arr is not None:
+                _norm = ccbc_norm[i] if ccbc_norm is not None else None
+                _lbl  = f"{ccbc_label} ({_norm:.1%})" if _norm is not None else ccbc_label
+                ax.stairs(np.asarray(_ccbc_arr) * 100, bins, lw=2.5, color='black', label=_lbl)
+
+        _finalize_syst_axis(ax, bins, xlabel, xsec, bin_labels, region_label)
+        ax.legend()
 
     return fig, axes
