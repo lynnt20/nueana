@@ -493,20 +493,27 @@ def get_ccbc_cov(
             )
         else:
             cov_ns_ns_direct = np.zeros((nbins, nbins))
+            _per_key_direct = {}
             for key in _iter_shared_keys(nc_output.rate_syst_dict, Bs_output.rate_syst_dict,
                                           allowed_keys, extra_dict=ns_output.xsec_syst_dict):
                 ns_h      = ns_output.xsec_syst_dict[key]["hists"]
                 ns_cv_key = np.asarray(ns_output.xsec_syst_dict[key].get("hist_cv", ns_output.rate_hist_cv))
                 ns_h, ns_cv_key = _rescale_detvar(ns_h, ns_cv_key, ns_output, key)
-                cov_ns_ns_direct += cross_cov(ns_h, ns_cv_key, ns_h, ns_cv_key)
+                _c = cross_cov(ns_h, ns_cv_key, ns_h, ns_cv_key)
+                _per_key_direct[key] = float(np.sum(_c))
+                cov_ns_ns_direct += _c
 
             # Compare universe-histogram-only contributions; subtract terms added
             # outside the cross_cov loop (data_stat_ns and cov-only entries).
+            # cov_ns_ns was scaled by pot_scale² in the main loop; cov_ns_ns_direct
+            # is built from raw (unscaled) ns_output histograms.  Apply pot_scale²
+            # here so both sides are in the same units before comparing.
             cov_ns_ns_syst = (cov_ns_ns
                               - (data_stat_ns if data_stat_ns is not None else 0.0)
                               - cov_Bs_only - cov_Ps_only)
+            cov_ns_ns_direct_scaled = cov_ns_ns_direct * pot_scale ** 2
             scale    = np.max(np.abs(cov_ns_ns_syst))
-            rel_diff = np.max(np.abs(cov_ns_ns_syst - cov_ns_ns_direct)) / scale if scale > 0 else 0.0
+            rel_diff = np.max(np.abs(cov_ns_ns_syst - cov_ns_ns_direct_scaled)) / scale if scale > 0 else 0.0
             if rel_diff > 1e-6:
                 warnings.warn(
                     f"cov_ns_ns cross-check failed (max relative diff = {rel_diff:.2e}). "
@@ -561,6 +568,7 @@ def ccbc_cov_from_universes(
     rcond: float = 1e-10,
     data_stat_nc: np.ndarray | None = None,
     data_stat_ns: np.ndarray | None = None,
+    scale: float = 1.0,
 ) -> dict:
     """Build CCBC covariance blocks from raw universe-histogram dicts (systs=True path).
 
@@ -594,15 +602,22 @@ def ccbc_cov_from_universes(
         before the pseudoinverse to soften the constraint.
     data_stat_ns : np.ndarray, shape (nbins, nbins), optional
         Poisson data-statistical covariance on n_S; added to ``cov_ms_ms``.
+    scale : float, optional
+        POT scale factor (``data_pot / mcbnb_pot``).  All covariance blocks and
+        ``cv_bs`` / ``cv_nc`` in the returned dict are multiplied by ``scale²`` /
+        ``scale`` so that the result is in data-POT² units.  ``data_stat_nc`` and
+        ``data_stat_ns`` must already be in data-POT² units when ``scale != 1``.
+        Default 1.0 (mcbnb_pot units, matching the input histograms).
 
     Returns
     -------
     dict
         ``cov_Bs_Bs``, ``cov_Bs_Bs_constr``, ``cov_Ps_Ps``, ``cov_Ps_Bs``,
         ``cov_Ps_Bs_constr``, ``cov_Bs_nc``, ``cov_nc_nc``, ``cov_ns_ns``,
-        ``cov_ms_ms`` — covariance blocks in event-count² units.
+        ``cov_ms_ms`` — covariance blocks in ``scale``² × event-count² units.
         ``pinv_nc_nc`` — pseudoinverse of symmetrised ``cov_nc_nc``.
-        ``cv_bs``, ``cv_nc`` — CV arrays for use by :func:`get_constrained_background`.
+        ``cv_bs``, ``cv_nc`` — CV arrays scaled by ``scale``, for use by
+        :func:`get_constrained_background`.
     """
     cv_ps = np.asarray(cv_ps, dtype=float)
     cv_bs = np.asarray(cv_bs, dtype=float)
@@ -630,6 +645,12 @@ def ccbc_cov_from_universes(
         cov_Ps_Bs += cross_cov(ps_h, cv_ps, bs_h, cv_bs)
         cov_Ps_nc += cross_cov(ps_h, cv_ps, nc_h, cv_nc)
         cov_Bs_nc += cross_cov(bs_h, cv_bs, nc_h, cv_nc)
+
+    if scale != 1.0:
+        s2 = scale ** 2
+        cov_Ps_Ps *= s2;  cov_Bs_Bs *= s2;  cov_nc_nc *= s2
+        cov_Ps_Bs *= s2;  cov_Ps_nc *= s2;  cov_Bs_nc *= s2
+        cv_bs = cv_bs * scale;  cv_nc = cv_nc * scale
 
     (cov_Bs_Bs_constr, cov_Ps_Bs_constr,
      cov_ms_ms, cov_ns_ns, pinv_nc) = _apply_ccbc_constraint(
@@ -661,6 +682,7 @@ def ccbc_cov_from_outputs(
     rcond: float = 1e-10,
     data_stat_nc: np.ndarray | None = None,
     data_stat_ns: np.ndarray | None = None,
+    scale: float = 1.0,
 ) -> dict:
     """Build CCBC covariance blocks from SystematicsOutput objects (rate-level).
 
@@ -704,7 +726,9 @@ def ccbc_cov_from_outputs(
         ``cov_Bs_Bs``, ``cov_Bs_Bs_constr``, ``cov_Ps_Bs``,
         ``cov_Ps_Bs_constr``, ``cov_Bs_nc``, ``cov_nc_nc``, ``cov_ns_ns``,
         ``cov_ms_ms``, ``pinv_nc_nc``, ``cv_bs``, ``cv_nc``.
-        All covariances are in event-count² units at ``mcbnb_pot``.
+        All covariances are in ``scale``² × event-count² units; ``cv_bs``
+        and ``cv_nc`` are scaled by ``scale``.  Pass ``data_stat_nc`` /
+        ``data_stat_ns`` in the same (data-POT²) units when ``scale != 1``.
     """
     _warn_key_mismatch(set(nc_output.rate_syst_dict), set(Bs_output.rate_syst_dict),
                        "nc_output", "Bs_output")
@@ -746,6 +770,12 @@ def ccbc_cov_from_outputs(
     cov_Bs_Bs += _sum_cov_only(Bs_output.rate_syst_dict, nbins)
     cov_nc_nc += _sum_cov_only(nc_output.rate_syst_dict, nbins)
     cov_Ps_Ps += _sum_cov_only(Ps_output.rate_syst_dict, nbins)
+
+    if scale != 1.0:
+        s2 = scale ** 2
+        cov_Ps_Ps *= s2;  cov_Bs_Bs *= s2;  cov_nc_nc *= s2
+        cov_Ps_Bs *= s2;  cov_Ps_nc *= s2;  cov_Bs_nc *= s2
+        cv_bs = cv_bs * scale;  cv_nc = cv_nc * scale
 
     (cov_Bs_Bs_constr, cov_Ps_Bs_constr,
      cov_ms_ms, cov_ns_ns, pinv_nc) = _apply_ccbc_constraint(
@@ -969,7 +999,7 @@ def plot_ccbc_constraint(
         )
         _draw_constraint_main_row(
             axes_ns_main[i], ns_hist, pre_cov_ns, post_cov_ns, cov_stat["cov_ns_ns"],
-            bins, centers, color_ns, r"$n_S^{CV}$", label_pre_ns, label_post_ns,
+            bins, centers, color_ns, r"$m_S^{CV}$", label_pre_ns, label_post_ns,
             var_config.var_labels[1], var_config.bin_labels,
         )
         _draw_constraint_ratio_row(
@@ -985,7 +1015,7 @@ def plot_ccbc_constraint(
 
     axes_Bs_main[0].set_ylabel(r"$B_S$ events")
     axes_Bs_ratio[0].set_ylabel("Ratio")
-    axes_ns_main[0].set_ylabel(r"$n_S$ events")
+    axes_ns_main[0].set_ylabel(r"$m_S$ events")
     axes_ns_ratio[0].set_ylabel("Ratio")
 
     all_axes = np.array([axes_Bs_main, axes_Bs_ratio,
@@ -1001,6 +1031,7 @@ def plot_ccbc_summary(
     var_config: VariableConfig,
     color_Bs: str = "C1",
     color_ns: str = "C0",
+    figsize: tuple[float, float] = (10, 5),
     axes: np.ndarray | None = None,
 ) -> tuple[plt.Figure, np.ndarray]:
     """Two-panel summary of total pre/post-constraint uncertainty reduction.
@@ -1080,7 +1111,7 @@ def plot_ccbc_summary(
     label_post_ns = f"Post-constraint ({_norm_pct(post_cov_ns, ns_hist):.1f}%)"
 
     if axes is None:
-        fig = plt.figure(figsize=(10, 5))
+        fig = plt.figure(figsize=figsize)
         gs  = GridSpec(2, 2, height_ratios=[4, 1], hspace=0.2, wspace=0.25)
         ax_bs_main  = fig.add_subplot(gs[0, 0])
         ax_ns_main  = fig.add_subplot(gs[0, 1])
@@ -1107,14 +1138,14 @@ def plot_ccbc_summary(
         edgecolor=mpl.colors.to_rgba("gray", 0.5), lw=0, hatch="////",
         label="MC stat only",
     )
-    ax_bs_main.set_title("Background only")
+    # ax_bs_main.set_title("Background only")
     ax_bs_main.set_ylabel("Events")
     ax_bs_main.legend(fontsize=9)
     ax_bs_main.set_xticks(bins)
     ax_bs_main.set_xticklabels(var_config.bin_labels, fontsize=8)
 
     # n_S main panel
-    ax_ns_main.stairs(ns_hist, bins, color="black", label=r"$n_S^{CV}$")
+    ax_ns_main.stairs(ns_hist, bins, color="black", label=r"$m_S^{CV}$")
     ax_ns_main.errorbar(centers, ns_hist, yerr=pre_err_ns,
                         fmt=".", capsize=3, color="black", label=label_pre_ns)
     ax_ns_main.errorbar(centers, ns_hist, yerr=post_err_ns,
@@ -1127,7 +1158,7 @@ def plot_ccbc_summary(
         edgecolor=mpl.colors.to_rgba("gray", 0.5), lw=0, hatch="////",
         label="MC stat only",
     )
-    ax_ns_main.set_title("Signal + Background")
+    # ax_ns_main.set_title("Signal + Background")
     ax_ns_main.set_ylabel("Events")
     ax_ns_main.legend(fontsize=9)
     ax_ns_main.set_xticks(bins)
@@ -1409,7 +1440,7 @@ def plot_ccbc_blocks(
     else:
         fig = axes[0].get_figure()
 
-    sns.heatmap(combined_frac_cov, cmap="mako", ax=axes[0],
+    sns.heatmap(combined_frac_cov, cmap="crest", ax=axes[0],
                 annot=True, fmt=".2f", annot_kws={"fontsize": 8},
                 cbar_kws={"label": "Fractional Covariance"})
     sns.heatmap(combined_corr, cmap="Spectral", ax=axes[1],

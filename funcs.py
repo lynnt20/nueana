@@ -386,10 +386,23 @@ def add_fractional_uncertainty(
     # via calc_matrices (cov = outer(delta, delta) / 1). No consistent single-universe
     # representation exists for diagonal, so hists is left None in that case.
     hists = (rate_hist_cv * (1 + frac_unc))[:, np.newaxis] if correlation == "fully_correlated" else None
+    # The xsec single_bin_hists must represent the variation on the *total*
+    # signal-region rate (signal + background), not just the background-subtracted
+    # signal, so that the CCBC cov_ns_ns cross-check identity
+    # ns_diff = Ps_diff + Bs_diff holds after collapse_to_1bin.
+    # sum_value_xsec = frac_unc * rate_total / xsec_total gives
+    # sbu = frac_unc * rate_total in _apply_target.
+    rate_total = float(result.rate_hist_cv.sum())
+    xsec_total = float(result.xsec_hist_cv.sum()) if result.has_xsec else None
+    sum_value_xsec = (
+        float(np.mean(frac_unc)) * rate_total / xsec_total
+        if xsec_total and xsec_total > 0 else None
+    )
     return add_uncertainty(
         result=result, cov=cov, key=key, category=category,
         target="both" if result.has_xsec else "rate",
         unc=frac_unc, sum_value=float(np.mean(frac_unc)),
+        sum_value_xsec=sum_value_xsec,
         hists=hists,
     )
 
