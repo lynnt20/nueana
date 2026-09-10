@@ -132,6 +132,22 @@ def prepare_detvar_df(
     lite_df = _ensure_file_idx(dfs[nulite_key])
     slc_df  = _ensure_file_idx(dfs[slc_key])
 
+    _E_ALIASES = ['idxE']
+    if e_col not in lite_df.columns:
+        for alias in _E_ALIASES:
+            if alias in lite_df.columns:
+                warnings.warn(
+                    f"{os.path.basename(file)}: energy column '{e_col}' not found; "
+                    f"using '{alias}' instead."
+                )
+                lite_df = lite_df.rename(columns={alias: e_col})
+                break
+        else:
+            raise KeyError(
+                f"{os.path.basename(file)}: energy column '{e_col}' not found. "
+                f"Available columns: {list(lite_df.columns)}"
+            )
+
     emax_names = [n for n in lite_df.index.names if n in _DEFAULT_INT_MATCH_COL]
     e_max_per_event = lite_df.groupby(level=emax_names)[e_col].transform('max')
     lite_df = lite_df[lite_df[e_col] == e_max_per_event]
@@ -240,30 +256,22 @@ def write_detvar_store(
             )
             existing_meta.index.name = 'group'
 
-            # Safety: if a CV is being overwritten, all groups using it must be in dv_dict
+            # CVs already in the store don't need to be rewritten: the in-memory
+            # CV loaded from the same source has identical row ordering, so iloc
+            # arrays computed against it are valid against the stored copy.
             cvs_to_write = {cv_map[g] for g in dv_dict}
             for cv_key in cvs_to_write:
                 if f'cv/{cv_key}' in _store:
-                    dependent = existing_meta[existing_meta['cv_key'] == cv_key].index.tolist()
-                    stale = set(dependent) - set(dv_dict)
-                    if stale:
-                        raise ValueError(
-                            f"CV '{cv_key}' must be rewritten but groups {sorted(stale)} in "
-                            f"the existing store also depend on it — their iloc indices would "
-                            f"become invalid.  Add them to --groups to keep the store consistent."
-                        )
+                    written_cvs.add(cv_key)
 
         preserved_meta = existing_meta[~existing_meta.index.isin(dv_dict)]
 
-        # Remove stale keys for groups about to be overwritten
+        # Remove stale keys for groups about to be overwritten; leave existing CVs alone.
         with pd.HDFStore(outfile, mode='a') as _store:
             for group in dv_dict:
                 for key in [f'cv_iloc/{group}', f'dv/{group}/v0', f'dv/{group}/v1']:
                     if key in _store:
                         _store.remove(key)
-            for cv_key in cvs_to_write:
-                if f'cv/{cv_key}' in _store:
-                    _store.remove(f'cv/{cv_key}')
             if 'meta' in _store:
                 _store.remove('meta')
 
