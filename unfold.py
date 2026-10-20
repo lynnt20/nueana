@@ -10,8 +10,10 @@ import pandas as pd
 import matplotlib.pyplot as plt
 from dataclasses import dataclass
 from collections.abc import Callable
+from matplotlib.gridspec import GridSpec
+import matplotlib.colors as mcolors
 
-from .utils import get_hist1d, get_hist2d, ensure_lexsorted, bin_geometry
+from .utils import get_hist1d, get_hist2d, bin_geometry
 from .classes import VariableConfig, SystematicsOutput
 from .syst import key_in_allowed, decompose_cov
 from .analysis import integrated_flux, NTARGETS
@@ -192,14 +194,12 @@ class UnfoldInput:
         -------
         UnfoldInput
         """
-        true_df = ensure_lexsorted(true_df, axis=1)
-
         response = get_response_matrix(reco_df, true_df, var)
 
         cv_signal = get_hist1d(
-            data=true_df[var.var_nu_col],
+            data=true_df[var.var_nu_col].to_numpy(),
             bins=var.bins,
-            weights=true_df.weights_mc,
+            weights=true_df.weights_mc.to_numpy(),
         )
 
         syst_covs = {
@@ -283,23 +283,19 @@ def get_response_matrix(
     np.ndarray, shape (n_bins, n_bins)
         R[i, j] = fraction of true-bin-j events reconstructed in reco-bin-i.
     """
-    # filter to signal events first — signal is a flat top-level column so
-    # no lexsort is needed to access it, and sorting the smaller result is cheaper
-    reco_df  = reco_df[reco_df.signal == 0]
-    reco_df  = ensure_lexsorted(reco_df, axis=1)
-    true_df  = ensure_lexsorted(true_df, axis=1)
+    # Filter to signal first (flat column, no lexsort needed), then extract
+    # only the required columns as numpy arrays. Single-label MultiIndex access
+    # is a hash lookup and does not require lexsort, so we skip the expensive
+    # full-DataFrame sort-copy that ensure_lexsorted would trigger on wide frames.
+    reco_df = reco_df[reco_df.signal == 0]
+    reco_weights = reco_df.weights_mc.to_numpy()
+    reco_x = reco_df[var.var_evt_reco_col].to_numpy()
+    reco_y = reco_df[var.var_evt_truth_col].to_numpy()
+    true_weights = true_df.weights_mc.to_numpy()
+    true_data = true_df[var.var_nu_col].to_numpy()
 
-    truth_hist = get_hist1d(
-        data=true_df[var.var_nu_col],
-        bins=var.bins,
-        weights=true_df.weights_mc,
-    )
-    smearing = get_hist2d(
-        weights=reco_df.weights_mc,
-        x=reco_df[var.var_evt_reco_col],
-        y=reco_df[var.var_evt_truth_col],
-        bins=var.bins,
-    )
+    truth_hist = get_hist1d(data=true_data, bins=var.bins, weights=true_weights)
+    smearing = get_hist2d(weights=reco_weights, x=reco_x, y=reco_y, bins=var.bins)
     response = np.divide(
         smearing,
         truth_hist,
@@ -318,6 +314,7 @@ def plot_unfolded_result(
     truths: dict[str, np.ndarray],
     ax: plt.Axes | None = None,
     truth_colors: dict[str, str] | None = None,
+    truth_linestyles: dict[str, str] | None = None,
     chisq_label_fmt: Callable[[str, float, int], str] | None = None,
     show_norm_band: bool = True,
     norm_band_ref: str | None = None,
@@ -325,6 +322,12 @@ def plot_unfolded_result(
     data_label: str = "unfolded (fake) data",
     ylabel: str | None = None,
     stat_cov: np.ndarray | None = None,
+    float_norm: bool = False,
+    show_ratio: bool = False,
+    ax_ratio: plt.Axes | None = None,
+    ratio_min: float = 0.5,
+    ratio_max: float = 1.5,
+    ratio_line_alpha: float = 1.0,
 ) -> dict:
     """Plot an unfolded measurement with smeared-truth overlays and a normalisation band.
 
@@ -341,6 +344,10 @@ def plot_unfolded_result(
         Axes to draw on. Created if None.
     truth_colors : dict of {label: color}, optional
         Per-label colour overrides; unspecified labels cycle through _DEFAULT_TRUTH_COLORS.
+    truth_linestyles : dict of {label: linestyle}, optional
+        Per-label linestyle overrides (e.g. ``{'NuWro': '--', 'NEUT': ':'}``) applied to
+        ``ax.stairs`` in the main panel and to the connecting line of ``ax_ratio.errorbar``
+        in the ratio panel.  Unspecified labels default to ``'-'`` (solid).
     chisq_label_fmt : callable, optional
         ``f(label, chisq, ndof) -> str``. Defaults to :func:`~nueana.funcs.format_chisq_label`.
     show_norm_band : bool, optional
@@ -364,10 +371,31 @@ def plot_unfolded_result(
         decomposition, so the norm band reflects systematic normalisation only.
         When None a single error bar is drawn (shape syst only when ``show_norm_band=True``,
         total otherwise).
+    float_norm : bool, optional
+        If True, minimise the chi² over a per-truth normalisation factor α before
+        reporting.  Uses the closed form α* = (tᵀ C⁻¹ m) / (tᵀ C⁻¹ t) with the full
+        ``UnfoldCov`` as C, and reports χ²_shape with ``ndof = nbins - 1``.  The
+        fitted α per truth is returned under the ``alpha`` key.  Default False.
+    show_ratio : bool, optional
+        Draw a lower panel with the ratio of unfolded data to each smeared truth.
+        When ``ax`` is None (no axes injection) a new figure is created with a
+        ``GridSpec(2, 1, height_ratios=[3, 1])`` layout and ``ax_ratio`` is
+        populated automatically.  When ``ax`` is provided, ``ax_ratio`` must also
+        be provided.  Default False.
+    ax_ratio : matplotlib.axes.Axes, optional
+        Pre-created ratio axes (lower panel).  Required when ``show_ratio=True``
+        and ``ax`` is provided.
+    ratio_min, ratio_max : float, optional
+        y-axis limits for the ratio panel.  Default (0.5, 1.5).
+    ratio_line_alpha : float, optional
+        Alpha for the connecting line between error bar centres in the ratio
+        panel.  Markers and error bar caps/stems remain fully opaque.  Default 1.0.
 
     Returns
     -------
-    dict with keys ``ax``, ``chisq`` ({label: float}), ``ndof``, ``cov_norm``, ``cov_shape``.
+    dict with keys ``ax``, ``chisq`` ({label: float}), ``ndof``, ``cov_norm``,
+    ``cov_shape``, ``alpha`` ({label: float} when ``float_norm``, else None),
+    ``ax_ratio`` (plt.Axes or None).
     """
     if not truths:
         raise ValueError("plot_unfolded_result requires at least one truth hist.")
@@ -382,11 +410,21 @@ def plot_unfolded_result(
     centers, widths  = bin_geometry(var)
 
     if ax is None:
-        _, ax = plt.subplots()
+        if show_ratio:
+            fig = plt.figure()
+            gs = GridSpec(2, 1, height_ratios=[3, 1], hspace=0.05)
+            ax = fig.add_subplot(gs[0])
+            ax_ratio = fig.add_subplot(gs[1], sharex=ax)
+        else:
+            _, ax = plt.subplots()
+    elif show_ratio and ax_ratio is None:
+        raise ValueError("show_ratio=True requires ax_ratio when ax is provided")
     if chisq_label_fmt is None:
         chisq_label_fmt = format_chisq_label
     if truth_colors is None:
         truth_colors = {}
+    if truth_linestyles is None:
+        truth_linestyles = {}
 
     # Propagate stat through the unfolding operator early — needed for both
     # the inner errorbar and for subtracting stat before decomposing norm/shape.
@@ -430,17 +468,29 @@ def plot_unfolded_result(
 
     # Truth overlays
     chisqs: dict[str, float] = {}
+    alphas: dict[str, float] | None = {} if float_norm else None
+    cov_inv = np.linalg.inv(cov) if float_norm else None
+    chisq_ndof = nbins - 1 if float_norm else nbins
     for i, (label, truth_hist) in enumerate(truths.items()):
         smeared = smear @ truth_hist * xsec_scale
-        chisq   = chi_squared(diff=smeared - unfold, cov=cov)
+        if float_norm:
+            tCinv = cov_inv @ smeared
+            alpha = float((smeared @ cov_inv @ unfold) / (smeared @ tCinv))
+            alphas[label] = alpha
+            plotted = alpha * smeared
+        else:
+            plotted = smeared
+        chisq = chi_squared(diff=plotted - unfold, cov=cov)
         chisqs[label] = float(chisq)
         color = truth_colors.get(
             label,
             _DEFAULT_TRUTH_COLORS[i % len(_DEFAULT_TRUTH_COLORS)],
         )
+        ls = truth_linestyles.get(label, '-')
         ax.stairs(
-            smeared / widths, bins, lw=1.5, color=color, alpha=0.9,
-            label=chisq_label_fmt(label, chisq, nbins),
+            plotted / widths, bins, lw=1.5, color=color, alpha=0.9,
+            linestyle=ls,
+            label=chisq_label_fmt(label, chisq, chisq_ndof),
         )
 
     if show_norm_band:
@@ -451,18 +501,79 @@ def plot_unfolded_result(
         )
 
     ax.set_xticks(bins)
-    ax.set_xticklabels(var.bin_labels)
-    ax.set_xlabel(var.var_labels[0],fontsize=8)
+    if show_ratio:
+        plt.setp(ax.get_xticklabels(), visible=False)
+    else:
+        ax.set_xticklabels(var.bin_labels)
+        ax.set_xlabel(var.var_labels[0], fontsize=8)
     if ylabel is None:
-        ylabel = _xsec_ylabel(var,)
+        ylabel = _xsec_ylabel(var)
     if ylabel:
         ax.set_ylabel(ylabel, fontsize=8)
-    ax.legend(frameon=False,fontsize=7)
+    handles, labels = ax.get_legend_handles_labels()
+    if data_label in labels:
+        i = labels.index(data_label)
+        handles = [handles[i]] + handles[:i] + handles[i+1:]
+        labels  = [labels[i]]  + labels[:i]  + labels[i+1:]
+    ax.legend(handles, labels, frameon=False, fontsize=7)
+
+    if show_ratio:
+        # Determine the shared outer error used in the main panel (per bin).
+        if stat_unfolded_cov is not None:
+            if cov_shape is not None:
+                outer_diag = (np.clip(np.diag(cov_shape), 0.0, None)
+                              + np.clip(np.diag(stat_unfolded_cov), 0.0, None))
+            else:
+                outer_diag = np.clip(np.diag(cov), 0.0, None)
+        else:
+            outer_diag = np.clip(np.diag(cov_shape if cov_shape is not None else cov), 0.0, None)
+        outer_err = np.sqrt(outer_diag)
+
+        for i, (label, truth_hist) in enumerate(truths.items()):
+            smeared = smear @ truth_hist * xsec_scale
+            if float_norm and alphas is not None:
+                smeared = alphas[label] * smeared
+            ratio = np.where(smeared > 0, unfold / smeared, np.nan)
+            ratio_err = np.where(smeared > 0, outer_err / smeared, np.nan)
+            color = truth_colors.get(
+                label,
+                _DEFAULT_TRUTH_COLORS[i % len(_DEFAULT_TRUTH_COLORS)],
+            )
+            ls = truth_linestyles.get(label, '-')
+            container = ax_ratio.errorbar(
+                centers, ratio, yerr=ratio_err,
+                capsize=1.5,
+                marker='s', markersize=3, color=color, lw=1.0, linestyle=ls,
+            )
+            if ratio_line_alpha < 1.0:
+                # Dim the connecting line while keeping markers and caps opaque.
+                # Line2D has no per-component alpha, so encode it in the line color
+                # and then restore full-opacity marker colors explicitly.
+                container[0].set_color(mcolors.to_rgba(color, ratio_line_alpha))
+                container[0].set_markerfacecolor(color)
+                container[0].set_markeredgecolor(color)
+
+        # Norm band around y=1 using the same cov_norm decomposition as the main panel.
+        # ref_smear was already computed in the show_norm_band block above.
+        if show_norm_band and cov_norm is not None:
+            norm_frac = np.where(ref_smear > 0, np.diag(np.sqrt(cov_norm)) / ref_smear, 0.0)
+            band = np.append(norm_frac[0], norm_frac)
+            ax_ratio.fill_between(bins, 1.0 - band, 1.0 + band,
+                                  edgecolor='none',step="pre", facecolor='gray', alpha=0.2)
+
+        ax_ratio.axhline(1, color='gray', linestyle='--', linewidth=1, zorder=0,alpha=0.5)
+        ax_ratio.set_ylim(ratio_min, ratio_max)
+        ax_ratio.set_ylabel("Data/Pred.", fontsize=8)
+        ax_ratio.set_xticks(bins)
+        ax_ratio.set_xticklabels(var.bin_labels)
+        ax_ratio.set_xlabel(var.var_labels[0], fontsize=8)
 
     return {
         "ax":        ax,
+        "ax_ratio":  ax_ratio,
         "chisq":     chisqs,
-        "ndof":      nbins,
+        "ndof":      chisq_ndof,
         "cov_norm":  cov_norm,
         "cov_shape": cov_shape,
+        "alpha":     alphas,
     }
