@@ -16,6 +16,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib as mpl
 from matplotlib.gridspec import GridSpec
+from matplotlib.transforms import blended_transform_factory
 import pandas as pd
 import warnings
 from dataclasses import fields as _dc_fields
@@ -673,7 +674,7 @@ def plot_var(indf: pd.DataFrame,
     cut_line_zorder = ncategories + 2
     if cut_val is not None:
         for i in range(len(cut_val)):
-            ax.axvline(cut_val[i],lw=2,color="gray",linestyle="--",zorder=cut_line_zorder)
+            ax.axvline(cut_val[i],lw=1,color="gray",linestyle="--",alpha=0.25,zorder=cut_line_zorder)
     
     total_err = np.sqrt(np.clip(np.diag(total_cov), a_min=0.0, a_max=None))
     syst_dict['__total_cov__']        = total_cov
@@ -905,7 +906,7 @@ def plot_mc_data(mc_df: pd.DataFrame,
     cut_val = _p.get('cut_val', None)
     if cut_val is not None:
         for cut in cut_val:
-            ax_sub.axvline(cut, color='black', linestyle='--', linewidth=2, alpha=0.5, zorder=1e2)
+            ax_sub.axvline(cut, color='black', linestyle='--', linewidth=1.0, alpha=0.25, zorder=1e2)
 
     if annot:
         ann_lines = _ratio_annotation_lines(data_hist, data_err, mc_tot, mc_cov, _mc_st)
@@ -1467,6 +1468,7 @@ def plot_syst_category_breakdown(
     show_cv: bool = False,
     projected_pot: float = 1e20,
     group_by: str = 'category',
+    show_norm_pct: bool = True,
 ) -> tuple[plt.Figure, np.ndarray, list, list]:
     """Plot the category-level systematics summary for any number of variables.
 
@@ -1495,6 +1497,9 @@ def plot_syst_category_breakdown(
     group_by : str, default 'category'
         Column to group by: ``'category'`` (GENIE, Flux, MCstat, DetVar, …) or
         ``'subcategory'`` (PMT, WireMod, SCE, calorimetry, other for DetVar rows).
+    show_norm_pct : bool, default True
+        If True, append the normalisation percentage to each legend label.
+        Set to False to produce cleaner labels when percentages are not needed.
 
     Returns
     -------
@@ -1536,22 +1541,33 @@ def plot_syst_category_breakdown(
             style  = category_dict[category]
             _label = (f"Data statistics\n[{_display_pot:.3g} POT]"
                       if category == 'Datastat' else style['label'])
+            _pct = f" ({sums.get(category, 0.):.1%})" if show_norm_pct else ""
             ax.stairs(
                 cat[category] * 100, bins,
                 lw=1.8, linestyle=style['line'],
-                label=f"{_label} ({sums.get(category, 0.):.1%})",
+                label=f"{_label}{_pct}",
                 color=style['color'], alpha=0.8,
             )
 
         tot = _combine_syst_uncertainties(syst_df)
         total_sum = float(np.sqrt(np.sum(syst_df['unc_norm'] ** 2)))
         if tot.size:
-            ax.stairs(tot * 100, bins, lw=2, color='black', label=f'Total ({total_sum:.1%})')
+            _pct = f" ({total_sum:.1%})" if show_norm_pct else ""
+            ax.stairs(tot * 100, bins, lw=2, color='black', label=f'Total{_pct}')
 
         _finalize_syst_axis(ax, bins, xlabel, xsec, bin_labels, region_label)
 
-    axes[-1].legend(bbox_to_anchor=(1.05, 1), loc='upper left',
-                    title="Uncertainty Sources (Normalization %)")
+    handles, labels = axes[0].get_legend_handles_labels()
+    _trans = blended_transform_factory(fig.transFigure, axes[0].transAxes)
+    _legend_title = "Uncertainty Sources (Normalization %)" if show_norm_pct else "Uncertainty Sources"
+    fig.legend(
+        handles, labels,
+        title=_legend_title,
+        loc='lower center',
+        bbox_to_anchor=(0.5, 1.02),
+        bbox_transform=_trans,
+        ncols=3,
+    )
 
     return fig, axes, cats_per_var, cat_sums_per_var
 
@@ -1565,6 +1581,7 @@ def plot_syst_breakdown(
     xsec: bool = False,
     subcategory: str | None = None,
     show_subcategories: bool = False,
+    show_norm_pct: bool = True,
 ) -> tuple[plt.Figure, np.ndarray]:
     """Plot the per-source systematics breakdown for one category.
 
@@ -1601,6 +1618,8 @@ def plot_syst_breakdown(
         of all rows in that subcategory, styled via ``category_dict``. Useful
         for DetVar to see PMT, WireMod, SCE, etc. at a glance alongside the
         individual sources.
+    show_norm_pct : bool, default True
+        If True, append the normalisation percentage to each legend label.
 
     Returns
     -------
@@ -1634,25 +1653,27 @@ def plot_syst_breakdown(
                 unc_sum  = float(np.sqrt(np.sum(group['unc_norm'] ** 2)))
                 combined = _combine_syst_uncertainties(group)
                 if combined.size:
+                    _pct = f" ({unc_sum:.1%})" if show_norm_pct else ""
                     ax.stairs(
                         combined * 100, bins,
                         lw=2.0, linestyle=style.get('line', '--'),
                         color=style.get('color', None),
-                        label=f"{style.get('label', subcat)} ({unc_sum:.1%})",
+                        label=f"{style.get('label', subcat)}{_pct}",
                     )
         else:
             for _, row in this_df.iterrows():
                 ax.stairs(
                     row.unc_diag * 100, bins,
                     lw=1.5, alpha=0.5,
-                    label=row.key + f" ({row['unc_norm']:.1%})" if row.top5 else "",
+                    label=(row.key + (f" ({row['unc_norm']:.1%})" if show_norm_pct else "")) if row.top5 else "",
                 )
 
         tot     = _combine_syst_uncertainties(this_df)
         tot_sum = float(np.sqrt(np.sum(this_df['unc_norm'] ** 2)))
         if tot.size:
+            _pct = f" ({tot_sum:.1%})" if show_norm_pct else ""
             ax.stairs(tot * 100, bins, lw=2, color=this_color,
-                      label=f'Total {this_label} ({tot_sum:.1%})')
+                      label=f'Total {this_label}{_pct}')
 
         _finalize_syst_axis(ax, bins, xlabel, xsec, bin_labels, region_label)
         ax.legend(title='top 5 sources')
@@ -1672,6 +1693,7 @@ def plot_syst_summary(
     ccbc_constrained: list[np.ndarray | None] | None = None,
     ccbc_norm: list[float | None] | None = None,
     ccbc_label: str = "Total (constr.)",
+    show_norm_pct: bool = True,
 ) -> tuple[plt.Figure, np.ndarray]:
     """Plot total syst, data stat, and combined total uncertainty for any number of variables.
 
@@ -1707,6 +1729,8 @@ def plot_syst_summary(
         POT displayed in the data-stat legend label when ``SystematicsOutput``
         has no ``data_pot`` set (i.e. when a projected estimate was used).
         When ``data_pot`` is set on the output the real data POT is used instead.
+    show_norm_pct : bool, default True
+        If True, append the normalisation percentage to each legend label.
     ccbc_constrained : list of ndarray or None, optional
         Per-variable fractional uncertainty arrays (values in [0, 1]) from a
         CCBC constraint. Must have the same length as ``syst_vars``; use ``None``
@@ -1744,21 +1768,23 @@ def plot_syst_summary(
                 unc_sum  = float(np.sqrt(np.sum(group['unc_norm'] ** 2)))
                 combined = _combine_syst_uncertainties(group)
                 if combined.size:
+                    _pct = f" ({unc_sum:.1%})" if show_norm_pct else ""
                     ax.stairs(
                         combined * 100, bins,
                         lw=1.2, linestyle=style.get('line', '-'),
                         color=style.get('color', None), alpha=0.5,
-                        label=f"{style['label']} ({unc_sum:.1%})",
+                        label=f"{style['label']}{_pct}",
                     )
 
         # Total systematics line (all but data stat).
         if not syst_rows.empty:
             tot_syst     = _combine_syst_uncertainties(syst_rows)
             tot_syst_sum = float(np.sqrt(np.sum(syst_rows['unc_norm'] ** 2)))
+            _pct = f" ({tot_syst_sum:.1%})" if show_norm_pct else ""
             ax.stairs(
                 tot_syst * 100, bins,
                 lw=2.0, linestyle='-.', color='steelblue',
-                label=f"Total syst. ({tot_syst_sum:.1%})",
+                label=f"Total syst.{_pct}",
             )
 
         # Data statistics line.
@@ -1768,10 +1794,11 @@ def plot_syst_summary(
             _ds_style  = category_dict.get(datastat_key, {})
             ds_unc     = _combine_syst_uncertainties(datastat_rows)
             ds_unc_sum = float(np.sqrt(np.sum(datastat_rows['unc_norm'] ** 2)))
+            _pct = f" ({ds_unc_sum:.1%})" if show_norm_pct else ""
             ax.stairs(
                 ds_unc * 100, bins,
                 lw=2.0, linestyle=_ds_style.get('line', ':'), color=_ds_style.get('color', 'C3'),
-                label=f"Data statistics\n[{_display_pot:.3g} POT] ({ds_unc_sum:.1%})",
+                label=f"Data statistics\n[{_display_pot:.3g} POT]{_pct}",
             )
 
         # Total (stat + syst) line.
@@ -1779,10 +1806,11 @@ def plot_syst_summary(
         tot_all_sum = float(np.sqrt(np.sum(syst_df['unc_norm'] ** 2)))
         if tot_all.size:
             _total_color = 'dimgray' if ccbc_constrained is not None else 'black'
+            _pct = f" ({tot_all_sum:.1%})" if show_norm_pct else ""
             ax.stairs(
                 tot_all * 100, bins,
                 lw=2.5, linestyle='-', color=_total_color,
-                label=f"Total ({tot_all_sum:.1%})",
+                label=f"Total{_pct}",
             )
 
         # Optional CCBC constrained total syst overlay.
@@ -1790,7 +1818,7 @@ def plot_syst_summary(
             _ccbc_arr = ccbc_constrained[i]
             if _ccbc_arr is not None:
                 _norm = ccbc_norm[i] if ccbc_norm is not None else None
-                _lbl  = f"{ccbc_label} ({_norm:.1%})" if _norm is not None else ccbc_label
+                _lbl  = f"{ccbc_label} ({_norm:.1%})" if (_norm is not None and show_norm_pct) else ccbc_label
                 ax.stairs(np.asarray(_ccbc_arr) * 100, bins, lw=2.5, color='black', label=_lbl)
 
         _finalize_syst_axis(ax, bins, xlabel, xsec, bin_labels, region_label)
