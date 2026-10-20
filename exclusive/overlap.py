@@ -4,7 +4,7 @@ Utilities for combining an exclusive sample with a nominal sample without double
 
 import pandas as pd
 
-__all__ = ['remove_signal_overlap', 'remove_background_overlap']
+__all__ = ['remove_signal_overlap', 'remove_backgr_overlap']
 
 
 def remove_signal_overlap(reco_df: pd.DataFrame, truth_df: pd.DataFrame) -> pd.DataFrame:
@@ -36,7 +36,7 @@ def remove_signal_overlap(reco_df: pd.DataFrame, truth_df: pd.DataFrame) -> pd.D
     return reco_df.loc[~reco_idx.isin(common_keys)]
 
 
-def remove_background_overlap(reco_df: pd.DataFrame, truth_df: pd.DataFrame) -> pd.DataFrame:
+def remove_backgr_overlap(reco_df: pd.DataFrame, truth_df: pd.DataFrame) -> pd.DataFrame:
     """Return rows of reco_df that have a matching event index in truth_df.
 
     Use this to restrict a reco sample to events that are matched to a truth
