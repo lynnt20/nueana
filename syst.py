@@ -934,6 +934,7 @@ def make_multiverse_weights(evtdf, knob_list, n_univs=100, evt_prefix=None, nudf
     for j, (knob, evtdf_knob_key, _cols, kind) in enumerate(tqdm(evtdf_active)):
         base  = (evtdf[evtdf_knob_key].morph.values if kind == 'morph'
                  else evtdf[evtdf_knob_key].ps1.values)
+        base  = np.where(np.isnan(base), 1.0, base)  # NaN morph → knob doesn't apply → no shift
         draws = _draws(knob, 1)
         if kind == 'morph':
             wgts = np.clip(1 + (base[:, None] - 1) * 2 * np.abs(draws), 0, 10)
@@ -952,6 +953,7 @@ def make_multiverse_weights(evtdf, knob_list, n_univs=100, evt_prefix=None, nudf
         for j, (knob, nudf_knob_cols, kind) in enumerate(nudf_active):
             base  = (nudf[knob].morph.values if kind == 'morph'
                      else nudf[knob].ps1.values)
+            base  = np.where(np.isnan(base), 1.0, base)  # NaN morph → knob doesn't apply → no shift
             draws = _draws(knob, 0)
             if kind == 'morph':
                 wgts = np.clip(1 + (base[:, None] - 1) * 2 * np.abs(draws), 0, 10)
