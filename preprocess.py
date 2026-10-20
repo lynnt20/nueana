@@ -64,6 +64,15 @@ def _flag_col(df: pd.DataFrame, name: str):
     return tuple([key] + [''] * (depth - 1))
 
 
+def _col(df: pd.DataFrame, *parts: str) -> tuple:
+    """Build a column key padded to df's MultiIndex depth."""
+    if not isinstance(df.columns, pd.MultiIndex):
+        return parts[0] if len(parts) == 1 else parts
+    depth = df.columns.nlevels
+    pad = max(0, depth - len(parts))
+    return tuple(parts) + ('',) * pad
+
+
 def is_fix_applied(df: pd.DataFrame, name: str) -> bool:
     """Return True if fix *name* has been recorded on *df*."""
     return _flag_col(df, name) in df.columns
@@ -114,7 +123,7 @@ def fix_flash_pe_scale(df: pd.DataFrame, scale: float = 0.66) -> pd.DataFrame:
     name = 'flash_pe_scale'
     if _skip_if_applied(df, name):
         return df
-    col = ('slc', 'barycenterFM', 'flashPEs', '', '', '')
+    col = _col(df, 'slc', 'barycenterFM', 'flashPEs')
     df[col] = df[col] * scale
     return _mark_applied(df, name)
 
@@ -141,7 +150,7 @@ def fix_flash_time(df: pd.DataFrame, offset: float = 0.19) -> pd.DataFrame:
     name = 'flash_time'
     if _skip_if_applied(df, name):
         return df
-    col = ('slc', 'barycenterFM', 'flashTime', '', '', '')
+    col = _col(df, 'slc', 'barycenterFM', 'flashTime')
     df[col] = df.slc.barycenterFM.flashTime + df.frameApplyAtCaf / 1e3 - offset
     return _mark_applied(df, name)
 
@@ -259,7 +268,7 @@ def fix_prim_shw_energy(
     name = 'prim_shw_energy'
     if _skip_if_applied(df, name):
         return df
-    col = ('primshw', 'shw', 'reco_energy', '', '', '')
+    col = _col(df, 'primshw', 'shw', 'reco_energy')
     if col in df.columns:
         expected = df.primshw.shw.plane.I2.energy * scale
         ratio = (df[col] / expected).dropna()
@@ -295,7 +304,7 @@ def fix_sec_shw_energy(
     name = 'sec_shw_energy'
     if _skip_if_applied(df, name):
         return df
-    col = ('secshw', 'shw', 'reco_energy', '', '', '')
+    col = _col(df, 'secshw', 'shw', 'reco_energy')
     df[col] = df.secshw.shw.plane.I2.energy * scale
     return _mark_applied(df, name)
 
@@ -367,25 +376,28 @@ def add_pi0(df: pd.DataFrame) -> pd.DataFrame:
     _arg = (2 / _denom_safe) - 1
     pi0_mag_alt = 0.135 * np.sqrt(np.where(_arg >= 0, _arg, np.nan))
 
+    def _c(*parts):
+        return _col(df, *parts)
+
     new_cols = pd.DataFrame({
-        ('pi0',    'cos2angle', '',    '', '', ''): cos2angle,
-        ('pi0',    'openangle', '',    '', '', ''): open_angle,
-        ('primshw', 'shw',     'p', 'x', '', ''): prim_px,
-        ('primshw', 'shw',     'p', 'y', '', ''): prim_py,
-        ('primshw', 'shw',     'p', 'z', '', ''): prim_pz,
-        ('secshw',  'shw',     'p', 'x', '', ''): sec_px,
-        ('secshw',  'shw',     'p', 'y', '', ''): sec_py,
-        ('secshw',  'shw',     'p', 'z', '', ''): sec_pz,
-        ('pi0',    'mass',      '',    '', '', ''): pi0_mass,
-        ('pi0',    'p',        'x',    '', '', ''): pi0_px,
-        ('pi0',    'p',        'y',    '', '', ''): pi0_py,
-        ('pi0',    'p',        'z',    '', '', ''): pi0_pz,
-        ('pi0',    'p',        'totp', '', '', ''): pi0_mag,
-        ('pi0',    'p',        'totp_alt', '', '', ''): pi0_mag_alt,
-        ('pi0',    'alpha',     '',    '', '', ''): alpha,
-        ('pi0',    'dir',      'x',    '', '', ''): pi0_dx,
-        ('pi0',    'dir',      'y',    '', '', ''): pi0_dy,
-        ('pi0',    'dir',      'z',    '', '', ''): pi0_dz,
+        _c('pi0',    'cos2angle'):        cos2angle,
+        _c('pi0',    'openangle'):        open_angle,
+        _c('primshw', 'shw', 'p', 'x'):  prim_px,
+        _c('primshw', 'shw', 'p', 'y'):  prim_py,
+        _c('primshw', 'shw', 'p', 'z'):  prim_pz,
+        _c('secshw',  'shw', 'p', 'x'):  sec_px,
+        _c('secshw',  'shw', 'p', 'y'):  sec_py,
+        _c('secshw',  'shw', 'p', 'z'):  sec_pz,
+        _c('pi0',    'mass'):             pi0_mass,
+        _c('pi0',    'p', 'x'):           pi0_px,
+        _c('pi0',    'p', 'y'):           pi0_py,
+        _c('pi0',    'p', 'z'):           pi0_pz,
+        _c('pi0',    'p', 'totp'):        pi0_mag,
+        _c('pi0',    'p', 'totp_alt'):    pi0_mag_alt,
+        _c('pi0',    'alpha'):            alpha,
+        _c('pi0',    'dir', 'x'):         pi0_dx,
+        _c('pi0',    'dir', 'y'):         pi0_dy,
+        _c('pi0',    'dir', 'z'):         pi0_dz,
     }, index=df.index)
 
     df = pd.concat([df, new_cols], axis=1)
