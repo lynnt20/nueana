@@ -31,12 +31,23 @@ def _pnfs_to_xrootd(path: str) -> str:
     return _XROOTD_PREFIX + path[len("/pnfs"):]
 
 
-def _chunk_copy(src, dst, chunk_size: int = 8 * 1024 * 1024) -> None:
-    while True:
-        chunk = src.read(chunk_size)
-        if not chunk:
-            break
-        dst.write(chunk)
+def _chunk_copy(src, dst, chunk_size: int = 8 * 1024 * 1024, total_bytes: int | None = None) -> None:
+    try:
+        from tqdm import tqdm
+        bar = tqdm(total=total_bytes, unit="B", unit_scale=True, desc="copying", leave=False)
+    except ImportError:
+        bar = None
+    try:
+        while True:
+            chunk = src.read(chunk_size)
+            if not chunk:
+                break
+            dst.write(chunk)
+            if bar is not None:
+                bar.update(len(chunk))
+    finally:
+        if bar is not None:
+            bar.close()
 
 
 @contextlib.contextmanager
@@ -64,8 +75,22 @@ def _local_hdf(file: str):
     os.close(fd)
     try:
         print(f"Streaming from pnfs: {file}")
-        with fsspec.open(url, "rb") as remote, open(tmp_path, "wb") as local:
-            _chunk_copy(remote, local)
+        print(f"  Connecting to XRootD ({url}) …", flush=True)
+        with fsspec.open(url, "rb") as remote:
+            total_bytes = getattr(remote, "size", None)
+            if total_bytes is None:
+                try:
+                    total_bytes = remote.seek(0, 2) or None
+                    remote.seek(0)
+                except Exception:
+                    total_bytes = None
+            if total_bytes is not None:
+                print(f"  File size: {total_bytes / 1e9:.2f} GB — copying …", flush=True)
+            else:
+                print("  Copying (unknown size) …", flush=True)
+            with open(tmp_path, "wb") as local:
+                _chunk_copy(remote, local, total_bytes=total_bytes)
+        print("  Done.", flush=True)
         yield tmp_path
     finally:
         try:
@@ -219,21 +244,32 @@ def load_mc(
     with _local_hdf(file) as local_file:
         n_total  = _get_n_split_local(local_file)
         n_splits = min(max_splits, n_total) if max_splits is not None else n_total
+
+        # Load lightweight tables (everything except nuecc) all at once so that
+        # hdr can be correctly joined against any nuecc chunk by index — split
+        # boundaries are not guaranteed to align between tables.
+        light_keys = [k for k in keys if k != 'nuecc']
+        light_dfs  = (
+            load_dfs(local_file, keys2load=light_keys, n_max_concat=n_splits)
+            if light_keys else {}
+        )
+
+        if 'histpotdf' in light_dfs:    pot  += light_dfs['histpotdf'].TotalPOT.sum()
+        elif 'hdr' in light_dfs:        pot  += light_dfs['hdr'].pot.sum()
+        if 'histgenevtdf' in light_dfs: ngen += light_dfs['histgenevtdf'].TotalGenEvents.sum()
+        elif 'hdr' in light_dfs:        ngen += light_dfs['hdr'][light_dfs['hdr'].first_in_subrun == 1].ngenevt.sum()
+
+        hdr_df   = light_dfs.get('hdr')
         starts   = range(0, n_splits, chunk_splits)
         iterator = _tqdm(starts) if _tqdm is not None else starts
 
         for i in iterator:
             n_load = min(chunk_splits, n_splits - i)
-            dfs = load_dfs(local_file, keys2load=keys, n_max_concat=n_load, start_split=i)
-
-            if 'histpotdf' in dfs:    pot  += dfs['histpotdf'].TotalPOT.sum()
-            elif 'hdr' in dfs:        pot  += dfs['hdr'].pot.sum()
-            if 'histgenevtdf' in dfs: ngen += dfs['histgenevtdf'].TotalGenEvents.sum()
-            elif 'hdr' in dfs:        ngen += dfs['hdr'][dfs['hdr'].first_in_subrun == 1].ngenevt.sum()
+            dfs    = load_dfs(local_file, keys2load=['nuecc'], n_max_concat=n_load, start_split=i)
 
             df    = preprocess_mc(dfs['nuecc'])
             sel   = select(df, cuts=cuts) if cuts is not None else df
-            chunk = merge_hdr(dfs['hdr'], sel)
+            chunk = merge_hdr(hdr_df, sel) if hdr_df is not None else sel
             del dfs
             chunk = define_signal(chunk, prefix=('slc', 'truth'))
             if add_pi0:
@@ -358,6 +394,9 @@ def merge_beam_spills(
     pot_df['spill_time'] = pot_df['spill_time_sec'] * 1e9 + pot_df['spill_time_nsec']
 
     pot_reset = pot_df.reset_index()
+    if 'file_idx' not in pot_reset.columns:
+        pot_reset['file_idx'] = 0
+        hdr_df['file_idx'] = 0
     hdr_reset = hdr_df.reset_index()[['__ntuple', 'entry', 'file_idx', 'evt', 'global_trigger_time']]
     hdr_reset['_orig_idx'] = np.arange(len(hdr_reset))
 
