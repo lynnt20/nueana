@@ -24,7 +24,7 @@ import seaborn as sns
 
 from .classes import SystematicsOutput, VariableConfig
 from .funcs import get_corr_from_cov, get_fractional_covariance, chi_squared
-from .plotting import _draw_step_band
+from .plotting import _draw_step_band, _annotate_below_legend, annotate_sbnd
 from .syst import key_in_allowed
 
 __all__ = [
@@ -221,10 +221,10 @@ def _draw_constraint_main_row(
         label="MC stat only",
     )
     if title is not None:
-        ax.set_title(title, fontsize=12)
-    ax.set_xlabel(xlabel, fontsize=10)
+        ax.set_title(title, )#fontsize=12)
+    ax.set_xlabel(xlabel, )#fontsize=10)
     ax.set_xticks(bins)
-    ax.set_xticklabels(bin_labels, fontsize=8)
+    ax.set_xticklabels(bin_labels, )#fontsize=8)
 
 
 def _draw_constraint_ratio_row(
@@ -1211,6 +1211,7 @@ def plot_ccbc_fd_comparison(
     axes: np.ndarray | None = None,
     color_pre: str = "C3",
     color_post: str = "C0",
+    legend_kwargs: dict | None = None,
 ) -> tuple[plt.Figure, np.ndarray, dict]:
     """Two-panel comparison of unconstrained and constrained predictions vs fake data.
 
@@ -1322,7 +1323,7 @@ def plot_ccbc_fd_comparison(
              title="constrained",   label=r"$m_S = \phi_S^{\rm CV} + B_S^{\rm constr}$", sub="post"),
     ]
     for p in panels:
-        p["ax"].set_title(p["title"], fontsize=12)
+        # p["ax"].set_title(p["title"], fontsize=12)
         p["ax"].stairs(p["pred"], bins, color=p["color"], lw=1.5, label=p["label"])
         p["ax"].fill_between(
             bins, _prepend_first(p["pred"] - p["err"]), _prepend_first(p["pred"] + p["err"]),
@@ -1336,34 +1337,19 @@ def plot_ccbc_fd_comparison(
         p["ax"].set_xticks(bins)
         p["ax"].set_xticklabels(var_config.bin_labels)
         p["ax"].tick_params(axis="y", labelsize=8)
-        p["ax"].legend(fontsize=9)
+        _leg_kw = {'loc': 'upper left'}
+        if legend_kwargs:
+            _leg_kw.update(legend_kwargs)
+        p["ax"].legend(**_leg_kw)
 
     axes[0].set_ylabel("Events")
     axes[1].tick_params(axis="y", labelleft=True)
 
-    # Anchor chi-squared annotations just below each legend using the rendered
-    # bounding box — mirrors the plot_mc_data pattern in plotting.py.
-    fig.canvas.draw()
-    renderer = fig.canvas.get_renderer()
+    _legend_loc = str(_leg_kw.get('loc', '')).lower()
     for p in panels:
-        ax = p["ax"]
-        leg = ax.get_legend()
-        if leg is not None:
-            bb           = leg.get_window_extent(renderer).transformed(ax.transAxes.inverted())
-            anchor_right = bb.x0 > 0.5
-            ann_x        = bb.x1 if anchor_right else bb.x0
-            ann_y        = bb.y0
-            ann_ha       = "right" if anchor_right else "left"
-        else:
-            ann_x, ann_y, ann_ha = 0.97, 0.55, "right"
-        ax.annotate(
-            _chisq_str(p["chisq"], p["sub"], ndof),
-            xy=(ann_x, ann_y),
-            xycoords=ax.transAxes,
-            xytext=(0, -4),
-            textcoords="offset points",
-            ha=ann_ha, va="top", 
-        )
+        _annotate_below_legend(fig, p["ax"], _chisq_str(p["chisq"], p["sub"], ndof),
+                               legend_loc=_legend_loc)
+        # annotate_sbnd(p["ax"])
 
     return fig, axes, {
         "chisq_pre":      chisq_pre,
