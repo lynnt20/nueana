@@ -1,4 +1,7 @@
-"""File input/output utilities for loading HDF5 data files."""
+"""File input/output utilities for loading HDF5 data files.
+
+Credit for get_n_split, _get_n_split_local, and _get_n_split_pnfs to Mun Gim.
+"""
 from __future__ import annotations
 
 import contextlib
@@ -104,7 +107,6 @@ def _get_n_split_local(local_path: str) -> int:
     return int(pd.read_hdf(local_path, key="split").n_split.iloc[0])
 
 
-# credit for first three functions to Mun!
 def get_n_split(file):
     """Get the number of splits in an HDF5 file.
 
@@ -506,8 +508,8 @@ def subset_to_pot(hdr_df: pd.DataFrame, target_pot: float) -> tuple:
     return hdr_df[hdr_df['run'].astype(int).isin(selected)], cumsum
 
 
-def filter_by_runs(df: pd.DataFrame, hdr_filtered: pd.DataFrame) -> pd.DataFrame:
-    """Filter *df* to events whose run number appears in *hdr_filtered*.
+def filter_by_runs(indf: pd.DataFrame, hdr_filtered: pd.DataFrame) -> pd.DataFrame:
+    """Filter *indf* to events whose run number appears in *hdr_filtered*.
 
     Designed to pair with :func:`subset_to_pot`.  Filters by the ``run``
     column, which is unambiguous across the hdr and nuecc table index
@@ -517,7 +519,7 @@ def filter_by_runs(df: pd.DataFrame, hdr_filtered: pd.DataFrame) -> pd.DataFrame
 
     Parameters
     ----------
-    df : pd.DataFrame
+    indf : pd.DataFrame
         Event DataFrame with a ``run`` column (flat or top-level MultiIndex).
     hdr_filtered : pd.DataFrame
         Filtered header returned by :func:`subset_to_pot`.
@@ -525,13 +527,11 @@ def filter_by_runs(df: pd.DataFrame, hdr_filtered: pd.DataFrame) -> pd.DataFrame
     Returns
     -------
     pd.DataFrame
-        *df* restricted to runs present in *hdr_filtered*.
+        *indf* restricted to runs present in *hdr_filtered*.
     """
     selected_runs = set(hdr_filtered['run'].astype(int))
-    run_col = df['run']
-    if isinstance(run_col, pd.DataFrame):
-        run_col = run_col.iloc[:, 0]
-    return df[run_col.astype(int).isin(selected_runs)]
+    run_col = indf['run'].squeeze()
+    return indf[run_col.astype(int).isin(selected_runs)]
 
 
 # ---------------------------------------------------------------------------

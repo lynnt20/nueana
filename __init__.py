@@ -1,22 +1,5 @@
-# Import config first to set up cafpyana in sys.path
+# Import config first to set up cafpyana in sys.path (and verify FLUX_FILE_NEW exists).
 from . import config
-
-# Import all modules
-from . import utils
-from . import io
-from . import plotting
-from . import syst
-from . import selection
-from . import analysis
-from . import classes
-from . import funcs
-from . import preprocess
-from . import detvar
-from . import exclusive
-from . import unfold
-from . import fdt
-from . import ccbc
-from . import generators
 
 from .utils import *
 from .io import *

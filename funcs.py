@@ -45,6 +45,7 @@ def get_corr_from_cov(cov):
         where=denom > 0
     )
 
+    # where=denom>0 leaves diagonal at 0 when a bin has zero variance; force to 1.
     np.fill_diagonal(corr, 1.0)
     return corr
 
