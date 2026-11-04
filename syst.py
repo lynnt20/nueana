@@ -542,10 +542,12 @@ def mcstat(indf, nuniv: int = 100,
 
     Notes
     -----
-    Each event is seeded from ``hash(event_identifiers) % 2**32``; all
-    ``nuniv`` Poisson(1.0) draws for that event are generated from a single
-    ``default_rng`` call, giving O(n_events) RNG constructions instead of
-    O(n_events × nuniv).
+    Each event is seeded from the first 4 bytes of
+    ``hashlib.md5("|".join(str(v) for v in row))``; all ``nuniv`` Poisson(1.0)
+    draws for that event are generated from a single ``default_rng`` call,
+    giving O(n_events) RNG constructions instead of O(n_events × nuniv).
+    Seeds are stable across interpreter restarts regardless of
+    ``PYTHONHASHSEED`` (unlike Python's built-in ``hash``).
     """
     if cols is None:
         cols = ['__ntuple', 'entry', 'rec.slc..index', 'run', 'subrun', 'evt', 'sample']
@@ -555,10 +557,14 @@ def mcstat(indf, nuniv: int = 100,
         if col not in top_level:
             raise ValueError(f"Column '{col}' not found in DataFrame columns or index.")
 
+    def _row_seed(row: pd.Series) -> int:
+        buf = "|".join(map(str, row)).encode()
+        return int.from_bytes(hashlib.md5(buf).digest()[:4], "big")
+
     seed_cols = [tuple([col] + [""] * (len(indf.columns[0]) - 1)) for col in cols]
     unique_seeds = (
         indf.reset_index()[seed_cols]
-        .apply(lambda x: hash(tuple(x)) % 2**32, axis=1)
+        .apply(_row_seed, axis=1)
         .to_numpy()
     )
     n_events = len(unique_seeds)
