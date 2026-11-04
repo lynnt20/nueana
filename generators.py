@@ -70,6 +70,11 @@ def load_flux_weights(flux_file: str) -> tuple[float, float]:
     nue_flux   = float(nue_flux_vals.sum())
     anue_flux  = float(anue_flux_vals.sum())
     total_flux = nue_flux + anue_flux
+    if total_flux == 0:
+        raise ValueError(
+            f"Flux histograms in {flux_file!r} sum to zero — "
+            "check that 'flux_sbnd_nue' and 'flux_sbnd_anue' are non-empty."
+        )
     return nue_flux / total_flux, anue_flux / total_flux
 
 
@@ -78,8 +83,8 @@ def load_flux_weights(flux_file: str) -> tuple[float, float]:
 # ---------------------------------------------------------------------------
 
 
-def _default_signal_fn(df: pd.DataFrame) -> pd.DataFrame:
-    return df[(df.cc == 1) & (df.PDGLep.abs() == 11) & (df.ELep > 0.5)]
+def _default_signal_fn(indf: pd.DataFrame) -> pd.DataFrame:
+    return indf[(indf.cc == 1) & (indf.PDGLep.abs() == 11) & (indf.ELep > 0.5)]
 
 
 def load_generator(

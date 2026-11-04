@@ -70,13 +70,13 @@ def merge_hdr(hdr_df, df):
     result = df.join(hdr_subset)
     return ensure_lexsorted(ensure_lexsorted(result, axis=0), axis=1)
 
-def apply_event_mask(df: pd.DataFrame, event_mask: str | None = None) -> pd.DataFrame:
+def apply_event_mask(indf: pd.DataFrame, event_mask: str | None = None) -> pd.DataFrame:
     """ Apply event mask filter to DataFrame.
 
     Parameters
     ----------
-    df : pd.DataFrame
-        Input DataFrame with a 'signal' column.
+    indf : pd.DataFrame
+        Input DataFrame with a 'signal' column (call ``define_signal`` first).
     event_mask : str or None
         Event classification filter: 'all', 'signal', or 'background'.
         If None (default), returns all events.
@@ -92,8 +92,21 @@ def apply_event_mask(df: pd.DataFrame, event_mask: str | None = None) -> pd.Data
     Raises
     ------
     ValueError
-        If event_mask is not one of the allowed values.
+        If event_mask is not one of the allowed values, or if the ``signal``
+        column is absent (``define_signal()`` must be called first).
     """
+    top_level = (
+        indf.columns.get_level_values(0)
+        if isinstance(indf.columns, pd.MultiIndex)
+        else indf.columns
+    )
+    if "signal" not in top_level:
+        raise ValueError(
+            "apply_event_mask requires a 'signal' column; "
+            "call analysis.define_signal() first."
+        )
+
+    df = indf
     # Normalize: convert None to "all" and validate
     if event_mask is None:
         event_mask = "all"

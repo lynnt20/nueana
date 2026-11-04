@@ -30,8 +30,20 @@ def remove_signal_overlap(reco_df: pd.DataFrame, truth_df: pd.DataFrame) -> pd.D
         ``truth_df`` removed.
     """
     truth_sig_df = truth_df[truth_df.signal == 0]
-    drop_idx = truth_sig_df.index.droplevel('rec.mc.nu..index')
-    reco_idx = reco_df.index.droplevel('rec.slc..index')
+    try:
+        drop_idx = truth_sig_df.index.droplevel('rec.mc.nu..index')
+    except KeyError:
+        raise KeyError(
+            "truth_df index is missing level 'rec.mc.nu..index'. "
+            "Expected a CAF-style MC DataFrame produced by load_mc()."
+        )
+    try:
+        reco_idx = reco_df.index.droplevel('rec.slc..index')
+    except KeyError:
+        raise KeyError(
+            "reco_df index is missing level 'rec.slc..index'. "
+            "Expected a CAF-style reco DataFrame produced by load_mc()."
+        )
     common_keys = drop_idx.intersection(reco_idx)
     return reco_df.loc[~reco_idx.isin(common_keys)]
 

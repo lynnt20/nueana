@@ -27,7 +27,7 @@ class CutSpec:
     accessor : callable, optional
         ``lambda df: <Series>`` — use when column access is more
         complex than a simple tuple key. Cut passes when
-        ``min < accessor(df) < max``.
+        ``min < accessor(df) < max``. Takes precedence over ``variable``.
     fn : callable, optional
         ``fn(df) -> bool mask`` — full override for cuts that are not
         a simple min/max comparison. Takes precedence over
@@ -98,6 +98,13 @@ class XSecInputs:
         if self.true_signal_df is not None:
             from .utils import ensure_lexsorted
             df = ensure_lexsorted(self.true_signal_df, axis=1)
+            top = (df.columns.get_level_values(0)
+                   if isinstance(df.columns, pd.MultiIndex) else df.columns)
+            if 'signal' not in top:
+                raise ValueError(
+                    "XSecInputs.true_signal_df is missing a 'signal' column; "
+                    "call analysis.define_signal() before passing the DataFrame."
+                )
             object.__setattr__(self, 'true_signal_df', df[df.signal == 0])
 
 
