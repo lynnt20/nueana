@@ -13,7 +13,7 @@ from collections.abc import Callable
 from matplotlib.gridspec import GridSpec
 import matplotlib.colors as mcolors
 
-from .utils import get_hist1d, get_hist2d, bin_geometry
+from .utils import ensure_lexsorted, get_hist1d, get_hist2d, bin_geometry
 from .classes import VariableConfig, SystematicsOutput
 from .syst import key_in_allowed, decompose_cov
 from .analysis import integrated_flux, NTARGETS
@@ -283,11 +283,10 @@ def get_response_matrix(
     np.ndarray, shape (n_bins, n_bins)
         R[i, j] = fraction of true-bin-j events reconstructed in reco-bin-i.
     """
-    # Filter to signal first (flat column, no lexsort needed), then extract
-    # only the required columns as numpy arrays. Single-label MultiIndex access
-    # is a hash lookup and does not require lexsort, so we skip the expensive
-    # full-DataFrame sort-copy that ensure_lexsorted would trigger on wide frames.
+    # Filter to signal first (flat column access), then lexsort for the tuple
+    # column lookups (var_evt_reco_col, var_evt_truth_col are multi-level keys).
     reco_df = reco_df[reco_df.signal == 0]
+    reco_df = ensure_lexsorted(reco_df, axis=1)
     reco_weights = reco_df.weights_mc.to_numpy()
     reco_x = reco_df[var.var_evt_reco_col].to_numpy()
     reco_y = reco_df[var.var_evt_truth_col].to_numpy()
@@ -500,12 +499,16 @@ def plot_unfolded_result(
             label=norm_band_label if norm_band_label else None,
         )
 
+    _plot_math   = var.var_plot_name.strip("$")
+    _unit_suffix = rf"~[\mathrm{{{var.var_unit}}}]" if var.var_unit else ""
+    x_label = rf"${_plot_math}^{{\mathrm{{reg}}}}{_unit_suffix}$"
     ax.set_xticks(bins)
     if show_ratio:
         plt.setp(ax.get_xticklabels(), visible=False)
+        # ax_ratio.grid(alpha=0.25)
     else:
         ax.set_xticklabels(var.bin_labels)
-        ax.set_xlabel(var.var_labels[0], fontsize=8)
+        ax.set_xlabel(x_label, fontsize=8)
     if ylabel is None:
         ylabel = _xsec_ylabel(var)
     if ylabel:
@@ -566,7 +569,7 @@ def plot_unfolded_result(
         ax_ratio.set_ylabel("Data/Pred.", fontsize=8)
         ax_ratio.set_xticks(bins)
         ax_ratio.set_xticklabels(var.bin_labels)
-        ax_ratio.set_xlabel(var.var_labels[0], fontsize=8)
+        ax_ratio.set_xlabel(x_label, fontsize=8)
 
     return {
         "ax":        ax,
