@@ -36,7 +36,9 @@ from .selection import select
 from .analysis import define_signal
 from .classes import XSecInputs
 from makedf.geniesyst import ar23_systematics, ar23p_systematics
-    
+
+_MAX_WEIGHT = 10.0  # clip threshold applied to all universe weights
+
 def is_xsec(col: tuple, xsec_inputs: XSecInputs | None) -> bool:
     """Check if event rate calculation should be used for cross-section systematics.
 
@@ -285,6 +287,58 @@ def get_xsec_hists(reco_df: pd.DataFrame,
     return _get_xsec_hists_inner(smear_flat_idx, w_sig, truth_sig_idx, true_signal_weights,
                                   sig_hist_cv, bkg_reco_idx, w_bkg, n_bins, return_response)
 
+def _hists_for_knob(
+    weights: np.ndarray,
+    true_signal_weights: np.ndarray | None,
+    reco_idx: np.ndarray,
+    n_out: int,
+    _xsec: dict | None,
+    col: tuple,
+    xsec_inputs,
+    save_response: bool,
+) -> dict:
+    """Compute hists (and optionally response/single_bin_hists) for one knob.
+
+    Parameters
+    ----------
+    weights : np.ndarray, shape (n_events, n_univs)
+        Per-event per-universe weights, already NaN-replaced, clipped to
+        ``_MAX_WEIGHT``, and scaled by ``weights_mc``.
+    true_signal_weights : np.ndarray or None, shape (n_true, n_univs)
+        Per-true-event per-universe weights; must be provided when
+        ``is_xsec(col, xsec_inputs)`` is True.
+    """
+    response = None
+    sb_hists = None
+
+    if is_xsec(col, xsec_inputs):
+        assert _xsec is not None
+        w_sig = weights[_xsec['sig_mask']]
+        w_bkg = weights[~_xsec['sig_mask']]
+        result = _get_xsec_hists_inner(
+            _xsec['smear_flat_idx'], w_sig, _xsec['truth_sig_idx'], true_signal_weights,
+            _xsec['sig_hist_cv'], _xsec['bkg_reco_idx'], w_bkg, n_out,
+            return_response=save_response,
+        )
+        hists, response = result if save_response else (result, None)
+        sb_hists = _get_xsec_hists_inner(
+            _xsec['sb_smear_flat_idx'], w_sig, _xsec['sb_truth_sig_idx'], true_signal_weights,
+            _xsec['sb_sig_hist_cv'], _xsec['sb_bkg_reco_idx'], w_bkg, 1,
+        )
+    else:
+        hists = np.array([
+            np.bincount(reco_idx, weights=weights[:, u], minlength=n_out)
+            for u in range(weights.shape[1])
+        ]).T
+
+    entry = {'hists': hists}
+    if response is not None:
+        entry['response'] = response
+    if sb_hists is not None:
+        entry['single_bin_hists'] = sb_hists
+    return entry
+
+
 def get_syst_hists(reco_df: pd.DataFrame,
                    reco_var: str | tuple,
                    bins: np.ndarray,
@@ -378,123 +432,50 @@ def get_syst_hists(reco_df: pd.DataFrame,
                      sb_bkg_reco_idx=np.zeros(int((~_sig_mask).sum()), dtype=np.int64),
                      sb_sig_hist_cv=np.array([_sig_hist_cv.sum()]))
     
-    # unisim
-    if len(unisim_col)>0:
+    # unisim — single universe per event; treat as (n, 1) for unified path
+    if len(unisim_col) > 0:
         for col in tqdm(unisim_col, desc='Running through unisims'):
-            weights = reco_df[col].values.astype(np.float64)
-            weights[np.isnan(weights)] = 1.0
-            weights[(weights>10) | (weights < 0)] = 1.0 
-            weights *= scaling
-
-            response = None
-            sb_hists = None
+            w = reco_df[col].values.astype(np.float64)
+            w[np.isnan(w)] = 1.0
+            w[(w > _MAX_WEIGHT) | (w < 0)] = 1.0
+            w = (w * scaling)[:, np.newaxis]           # (n, 1)
+            tsw = None
             if is_xsec(col, xsec_inputs):
-                assert _xsec is not None  # guaranteed by the _xsec initialization block above
-                true_signal_weights = xsec_inputs.true_signal_df[col[2:]].values.astype(np.float64) * xsec_inputs.true_signal_scale
-                tsw = true_signal_weights.reshape(-1, 1)
-                w_sig = weights[_xsec['sig_mask']].reshape(-1, 1)
-                w_bkg = weights[~_xsec['sig_mask']].reshape(-1, 1)
-                result = _get_xsec_hists_inner(
-                    _xsec['smear_flat_idx'], w_sig, _xsec['truth_sig_idx'], tsw,
-                    _xsec['sig_hist_cv'], _xsec['bkg_reco_idx'], w_bkg, n_out,
-                    return_response=save_response,
-                )
-                hists, response = result if save_response else (result, None)
-                sb_hists = _get_xsec_hists_inner(
-                    _xsec['sb_smear_flat_idx'], w_sig, _xsec['sb_truth_sig_idx'], tsw,
-                    _xsec['sb_sig_hist_cv'], _xsec['sb_bkg_reco_idx'], w_bkg, 1,
-                )
-            else:
-                hists = np.bincount(reco_idx, weights=weights, minlength=n_out).reshape(n_out, 1)
+                tsw = (xsec_inputs.true_signal_df[col[2:]].values.astype(np.float64)
+                       * xsec_inputs.true_signal_scale).reshape(-1, 1)
+            syst_dict[col[2]] = _hists_for_knob(
+                w, tsw, reco_idx, n_out, _xsec, col, xsec_inputs, save_response)
 
-            entry = {'hists': hists}
-            if response is not None:
-                entry['response'] = response
-            if sb_hists is not None:
-                entry['single_bin_hists'] = sb_hists
-            syst_dict[col[2]] = entry
-
-    # multisig (ps1/ms1 pairs)
-    if len(multisig_col)>0:
+    # multisig — ps1/ms1 pairs; treat as (n, 2)
+    if len(multisig_col) > 0:
         for col in tqdm(multisig_col, desc='Running through multisig'):
-            ps1_col = col
-            ms1_col = tuple([x if x != "ps1" else "ms1" for x in list(col)])
-
-            ps1 = np.nan_to_num(reco_df[ps1_col].values.astype(np.float64), copy=False, nan=1.0)
+            ms1_col = tuple([x if x != 'ps1' else 'ms1' for x in col])
+            ps1 = np.nan_to_num(reco_df[col].values.astype(np.float64),    copy=False, nan=1.0)
             ms1 = np.nan_to_num(reco_df[ms1_col].values.astype(np.float64), copy=False, nan=1.0)
-            weights = np.stack([ps1, ms1]).T 
-            weights[(weights>10) | (weights < 0)] = 1.0 
-            weights *= scaling[:, np.newaxis]
-            
-            response = None
-            sb_hists = None
+            w = np.stack([ps1, ms1]).T                 # (n, 2)
+            w[(w > _MAX_WEIGHT) | (w < 0)] = 1.0
+            w *= scaling[:, np.newaxis]
+            tsw = None
             if is_xsec(col, xsec_inputs):
-                assert _xsec is not None  # guaranteed by the _xsec initialization block above
-                true_signal_ps1 = np.nan_to_num(xsec_inputs.true_signal_df[ps1_col[2:]].values.astype(np.float64), copy=False, nan=1.0)
-                true_signal_ms1 = np.nan_to_num(xsec_inputs.true_signal_df[ms1_col[2:]].values.astype(np.float64), copy=False, nan=1.0)
-                true_signal_weights = np.stack([true_signal_ps1, true_signal_ms1]).T * xsec_inputs.true_signal_scale
-                w_sig = weights[_xsec['sig_mask']]
-                w_bkg = weights[~_xsec['sig_mask']]
-                result = _get_xsec_hists_inner(
-                    _xsec['smear_flat_idx'], w_sig, _xsec['truth_sig_idx'], true_signal_weights,
-                    _xsec['sig_hist_cv'], _xsec['bkg_reco_idx'], w_bkg, n_out,
-                    return_response=save_response,
-                )
-                hists, response = result if save_response else (result, None)
-                sb_hists = _get_xsec_hists_inner(
-                    _xsec['sb_smear_flat_idx'], w_sig, _xsec['sb_truth_sig_idx'], true_signal_weights,
-                    _xsec['sb_sig_hist_cv'], _xsec['sb_bkg_reco_idx'], w_bkg, 1,
-                )
-            else:
-                hists = np.array([
-                    np.bincount(reco_idx, weights=weights[:, u], minlength=n_out)
-                    for u in range(weights.shape[1])
-                ]).T
+                tps1 = np.nan_to_num(xsec_inputs.true_signal_df[col[2:]].values.astype(np.float64),    copy=False, nan=1.0)
+                tms1 = np.nan_to_num(xsec_inputs.true_signal_df[ms1_col[2:]].values.astype(np.float64), copy=False, nan=1.0)
+                tsw  = np.stack([tps1, tms1]).T * xsec_inputs.true_signal_scale
+            syst_dict[col[2]] = _hists_for_knob(
+                w, tsw, reco_idx, n_out, _xsec, col, xsec_inputs, save_response)
 
-            entry = {'hists': hists}
-            if response is not None:
-                entry['response'] = response
-            if sb_hists is not None:
-                entry['single_bin_hists'] = sb_hists
-            syst_dict[col[2]] = entry
-
-    # multisim
-    if len(multisim_col)>0:
+    # multisim — many universes; weights already (n, nuniv)
+    if len(multisim_col) > 0:
         for col in tqdm(multisim_col, desc='Running through multisims'):
-            weights = reco_df[col].values.astype(np.float64)
-            weights[np.isnan(weights)] = 1.0
-            weights[(weights>10) | (weights<0)] = 1
-            weights *= scaling[:, np.newaxis]
-
-            response = None
-            sb_hists = None
+            w = reco_df[col].values.astype(np.float64)
+            w[np.isnan(w)] = 1.0
+            w[(w > _MAX_WEIGHT) | (w < 0)] = 1.0
+            w *= scaling[:, np.newaxis]
+            tsw = None
             if is_xsec(col, xsec_inputs):
-                assert _xsec is not None  # guaranteed by the _xsec initialization block above
-                true_signal_weights = xsec_inputs.true_signal_df[col[2:]].values.astype(np.float64) * xsec_inputs.true_signal_scale
-                w_sig = weights[_xsec['sig_mask']]
-                w_bkg = weights[~_xsec['sig_mask']]
-                result = _get_xsec_hists_inner(
-                    _xsec['smear_flat_idx'], w_sig, _xsec['truth_sig_idx'], true_signal_weights,
-                    _xsec['sig_hist_cv'], _xsec['bkg_reco_idx'], w_bkg, n_out,
-                    return_response=save_response,
-                )
-                hists, response = result if save_response else (result, None)
-                sb_hists = _get_xsec_hists_inner(
-                    _xsec['sb_smear_flat_idx'], w_sig, _xsec['sb_truth_sig_idx'], true_signal_weights,
-                    _xsec['sb_sig_hist_cv'], _xsec['sb_bkg_reco_idx'], w_bkg, 1,
-                )
-            else:
-                hists = np.array([
-                    np.bincount(reco_idx, weights=weights[:, u], minlength=n_out)
-                    for u in range(weights.shape[1])
-                ]).T
-
-            entry = {'hists': hists}
-            if response is not None:
-                entry['response'] = response
-            if sb_hists is not None:
-                entry['single_bin_hists'] = sb_hists
-            syst_dict[col[2]] = entry
+                tsw = (xsec_inputs.true_signal_df[col[2:]].values.astype(np.float64)
+                       * xsec_inputs.true_signal_scale)
+            syst_dict[col[2]] = _hists_for_knob(
+                w, tsw, reco_idx, n_out, _xsec, col, xsec_inputs, save_response)
 
     return syst_dict, cv
 
@@ -902,28 +883,27 @@ def make_multiverse_weights(evtdf, knob_list, n_univs=100, evt_prefix=None, nudf
     evtdf_cols_to_drop = []
     nudf_cols_to_drop  = []
 
+    def _knob_kind(cols) -> str | None:
+        top = cols.get_level_values(0) if isinstance(cols, pd.MultiIndex) else cols
+        if 'morph' in top:  return 'morph'
+        if 'ps1'   in top:  return 'multisigma'
+        return None
+
     for knob in knob_list:
         evtdf_knob_key  = (evt_prefix + (knob,)) if evt_prefix else knob
         evtdf_knob_cols = evtdf[evtdf_knob_key].columns
-        if len(evtdf_knob_cols) == 1:
-            evtdf_active.append((knob, evtdf_knob_key, evtdf_knob_cols, 'morph'))
-            if drop_originals:
-                key_t = evtdf_knob_key if isinstance(evtdf_knob_key, tuple) else (evtdf_knob_key,)
-                evtdf_cols_to_drop.extend(key_t + col for col in evtdf_knob_cols)
-        elif len(evtdf_knob_cols) == 7:
-            evtdf_active.append((knob, evtdf_knob_key, evtdf_knob_cols, 'multisigma'))
+        kind = _knob_kind(evtdf_knob_cols)
+        if kind is not None:
+            evtdf_active.append((knob, evtdf_knob_key, evtdf_knob_cols, kind))
             if drop_originals:
                 key_t = evtdf_knob_key if isinstance(evtdf_knob_key, tuple) else (evtdf_knob_key,)
                 evtdf_cols_to_drop.extend(key_t + col for col in evtdf_knob_cols)
 
         if nudf is not None:
             nudf_knob_cols = nudf[knob].columns
-            if len(nudf_knob_cols) == 1:
-                nudf_active.append((knob, nudf_knob_cols, 'morph'))
-                if drop_originals:
-                    nudf_cols_to_drop.extend((knob,) + col for col in nudf_knob_cols)
-            elif len(nudf_knob_cols) == 7:
-                nudf_active.append((knob, nudf_knob_cols, 'multisigma'))
+            kind = _knob_kind(nudf_knob_cols)
+            if kind is not None:
+                nudf_active.append((knob, nudf_knob_cols, kind))
                 if drop_originals:
                     nudf_cols_to_drop.extend((knob,) + col for col in nudf_knob_cols)
 
