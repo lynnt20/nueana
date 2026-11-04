@@ -288,7 +288,8 @@ def define_signal(indf: pd.DataFrame, prefix=None):
     pandas.DataFrame
         DataFrame with added ``signal`` column (values from ``signal_dict``).
     """
-    nudf = ensure_lexsorted(ensure_lexsorted(indf, 0), 1)
+    nudf = ensure_lexsorted(indf, 0)
+    nudf = ensure_lexsorted(nudf.copy(), 1)
 
     mcdf = nudf[prefix] if prefix is not None else nudf
 
@@ -356,8 +357,7 @@ def define_generic(indf: pd.DataFrame, prefix=None):
 
     if ((nudf.signal < 0) | (nudf.signal >= len(generic_dict))).any():
         print("Warning: unidentified signal/background channels present.")
-    indf["signal"] = nudf["signal"]
-    return indf
+    return nudf
 
 
 # ---------------------------------------------------------------------------

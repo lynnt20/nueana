@@ -30,6 +30,8 @@ Pi0 fix (opt-in, call after preprocess_mc / preprocess_data)
 - :func:`add_pi0`  — pi0 kinematics: opening angle, invariant mass, momentum
 """
 
+from __future__ import annotations
+
 import warnings
 
 import numpy as np
@@ -107,7 +109,7 @@ def _skip_if_applied(df: pd.DataFrame, name: str) -> bool:
 # MC-only fixes
 # ---------------------------------------------------------------------------
 
-def fix_flash_pe_scale(df: pd.DataFrame, scale: float = 0.66) -> pd.DataFrame:
+def fix_flash_pe_scale(indf: pd.DataFrame, scale: float = 0.66) -> pd.DataFrame:
     """Scale flash PEs by *scale* (MC only).
 
     Corrects for the flash PE calibration difference between MC and data.
@@ -115,14 +117,15 @@ def fix_flash_pe_scale(df: pd.DataFrame, scale: float = 0.66) -> pd.DataFrame:
 
     Parameters
     ----------
-    df : pd.DataFrame
+    indf : pd.DataFrame
         MC DataFrame containing ``slc.barycenterFM.flashPEs``.
     scale : float
         Multiplicative factor applied to flash PE values.
     """
     name = 'flash_pe_scale'
-    if _skip_if_applied(df, name):
-        return df
+    if _skip_if_applied(indf, name):
+        return indf
+    df = indf.copy()
     col = _col(df, 'slc', 'barycenterFM', 'flashPEs')
     df[col] = df[col] * scale
     return _mark_applied(df, name)
@@ -132,7 +135,7 @@ def fix_flash_pe_scale(df: pd.DataFrame, scale: float = 0.66) -> pd.DataFrame:
 # Data-only fixes
 # ---------------------------------------------------------------------------
 
-def fix_flash_time(df: pd.DataFrame, offset: float = 0.19) -> pd.DataFrame:
+def fix_flash_time(indf: pd.DataFrame, offset: float = 0.19) -> pd.DataFrame:
     """Apply flash time correction using the per-event frame offset (data only).
 
     Corrects the recorded flash time as::
@@ -141,15 +144,16 @@ def fix_flash_time(df: pd.DataFrame, offset: float = 0.19) -> pd.DataFrame:
 
     Parameters
     ----------
-    df : pd.DataFrame
+    indf : pd.DataFrame
         Data DataFrame containing ``slc.barycenterFM.flashTime`` and
         ``frameApplyAtCaf``.
     offset : float
         Data–MC timing offset in µs (default 0.19 µs).
     """
     name = 'flash_time'
-    if _skip_if_applied(df, name):
-        return df
+    if _skip_if_applied(indf, name):
+        return indf
+    df = indf.copy()
     col = _col(df, 'slc', 'barycenterFM', 'flashTime')
     df[col] = df.slc.barycenterFM.flashTime + df.frameApplyAtCaf / 1e3 - offset
     return _mark_applied(df, name)
@@ -159,7 +163,7 @@ def fix_flash_time(df: pd.DataFrame, offset: float = 0.19) -> pd.DataFrame:
 # Bundled entry points
 # ---------------------------------------------------------------------------
 
-def preprocess_mc(df: pd.DataFrame, *, flash_pe_scale: float = 0.66) -> pd.DataFrame:
+def preprocess_mc(indf: pd.DataFrame, *, flash_pe_scale: float = 0.66) -> pd.DataFrame:
     """Apply all standard MC preprocessing fixes in order.
 
     Applies:
@@ -174,19 +178,19 @@ def preprocess_mc(df: pd.DataFrame, *, flash_pe_scale: float = 0.66) -> pd.DataF
 
     Parameters
     ----------
-    df : pd.DataFrame
+    indf : pd.DataFrame
         MC DataFrame.
     flash_pe_scale : float
         Scale factor forwarded to :func:`fix_flash_pe_scale` (default 0.66).
     """
-    df = fix_flash_pe_scale(df, scale=flash_pe_scale)
+    df = fix_flash_pe_scale(indf, scale=flash_pe_scale)
     df = fix_prim_shw_energy(df)
     df = fix_sec_shw_energy(df)
     df = add_phi(df)
     return df
 
 
-def preprocess_data(df: pd.DataFrame, *, flash_time_offset: float = 0.19) -> pd.DataFrame:
+def preprocess_data(indf: pd.DataFrame, *, flash_time_offset: float = 0.19) -> pd.DataFrame:
     """Apply all standard data preprocessing fixes in order.
 
     Applies:
@@ -201,19 +205,19 @@ def preprocess_data(df: pd.DataFrame, *, flash_time_offset: float = 0.19) -> pd.
 
     Parameters
     ----------
-    df : pd.DataFrame
+    indf : pd.DataFrame
         Data DataFrame (on-beam or off-beam).
     flash_time_offset : float
         Timing offset in µs forwarded to :func:`fix_flash_time` (default 0.19).
     """
-    df = fix_flash_time(df, offset=flash_time_offset)
+    df = fix_flash_time(indf, offset=flash_time_offset)
     df = fix_prim_shw_energy(df)
     df = fix_sec_shw_energy(df)
     df = add_phi(df)
     return df
 
 
-def add_phi(df: pd.DataFrame) -> pd.DataFrame:
+def add_phi(indf: pd.DataFrame) -> pd.DataFrame:
     """Compute azimuthal angle φ (degrees) for the primary shower and track.
 
     Stores results in ``primshw.shw.dir.phi`` and ``primtrk.trk.dir.phi``.
@@ -221,25 +225,23 @@ def add_phi(df: pd.DataFrame) -> pd.DataFrame:
 
     Parameters
     ----------
-    df : pd.DataFrame
+    indf : pd.DataFrame
         DataFrame containing ``primshw.shw.dir.{x,y}`` and
         ``primtrk.trk.dir.{x,y}``.
     """
     name = 'phi'
-    if _skip_if_applied(df, name):
-        return df
-    depth = df.columns.nlevels if isinstance(df.columns, pd.MultiIndex) else 1
-    pad = [''] * max(0, depth - 4)
-    shw_col = tuple(['primshw', 'shw', 'dir', 'phi'] + pad)
-    trk_col = tuple(['primtrk', 'trk', 'dir', 'phi'] + pad)
+    if _skip_if_applied(indf, name):
+        return indf
+    shw_col = _col(indf, 'primshw', 'shw', 'dir', 'phi')
+    trk_col = _col(indf, 'primtrk', 'trk', 'dir', 'phi')
 
     # Compute phi values
-    shw_phi = np.arctan2(df.primshw.shw.dir.x, df.primshw.shw.dir.y) * 180 / np.pi
-    trk_phi = np.arctan2(df.primtrk.trk.dir.x, df.primtrk.trk.dir.y) * 180 / np.pi
+    shw_phi = np.arctan2(indf.primshw.shw.dir.x, indf.primshw.shw.dir.y) * 180 / np.pi
+    trk_phi = np.arctan2(indf.primtrk.trk.dir.x, indf.primtrk.trk.dir.y) * 180 / np.pi
 
     # Batch add columns to avoid fragmentation
     new_cols = pd.DataFrame({shw_col: shw_phi, trk_col: trk_phi})
-    df = pd.concat([df, new_cols], axis=1)
+    df = pd.concat([indf, new_cols], axis=1)
     return _mark_applied(df, name)
 
 
@@ -248,7 +250,7 @@ def add_phi(df: pd.DataFrame) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 
 def fix_prim_shw_energy(
-    df: pd.DataFrame,
+    indf: pd.DataFrame,
     scale: float = 1.17,
 ) -> pd.DataFrame:
     """Set primary shower reco_energy from collection-plane (I2) energy * scale.
@@ -260,18 +262,18 @@ def fix_prim_shw_energy(
 
     Parameters
     ----------
-    df : pd.DataFrame
+    indf : pd.DataFrame
         DataFrame containing ``primshw.shw.plane.I2.energy``.
     scale : float
         Global energy scale factor (default 1.17).
     """
     name = 'prim_shw_energy'
-    if _skip_if_applied(df, name):
-        return df
-    col = _col(df, 'primshw', 'shw', 'reco_energy')
-    if col in df.columns:
-        expected = df.primshw.shw.plane.I2.energy * scale
-        ratio = (df[col] / expected).dropna()
+    if _skip_if_applied(indf, name):
+        return indf
+    col = _col(indf, 'primshw', 'shw', 'reco_energy')
+    if col in indf.columns:
+        expected = indf.primshw.shw.plane.I2.energy * scale
+        ratio = (indf[col] / expected).dropna()
         if not np.allclose(ratio, 1.0, rtol=0.01):
             warnings.warn(
                 f"primshw.shw.reco_energy already exists but differs from "
@@ -280,12 +282,14 @@ def fix_prim_shw_energy(
                 "Overwriting.",
                 stacklevel=2,
             )
+    df = indf.copy()
+    col = _col(df, 'primshw', 'shw', 'reco_energy')
     df[col] = df.primshw.shw.plane.I2.energy * scale
     return _mark_applied(df, name)
 
 
 def fix_sec_shw_energy(
-    df: pd.DataFrame,
+    indf: pd.DataFrame,
     scale: float = 1.17,
 ) -> pd.DataFrame:
     """Set secondary shower reco_energy from collection-plane (I2) energy * scale.
@@ -296,20 +300,21 @@ def fix_sec_shw_energy(
 
     Parameters
     ----------
-    df : pd.DataFrame
+    indf : pd.DataFrame
         DataFrame containing ``secshw.shw.plane.I2.energy``.
     scale : float
         Global energy scale factor (default 1.17).
     """
     name = 'sec_shw_energy'
-    if _skip_if_applied(df, name):
-        return df
+    if _skip_if_applied(indf, name):
+        return indf
+    df = indf.copy()
     col = _col(df, 'secshw', 'shw', 'reco_energy')
     df[col] = df.secshw.shw.plane.I2.energy * scale
     return _mark_applied(df, name)
 
 
-def add_pi0(df: pd.DataFrame) -> pd.DataFrame:
+def add_pi0(indf: pd.DataFrame) -> pd.DataFrame:
     """Compute pi0 kinematics from the primary and secondary shower.
 
     Assumes ``primshw.shw.reco_energy`` and ``secshw.shw.reco_energy`` have
@@ -333,20 +338,20 @@ def add_pi0(df: pd.DataFrame) -> pd.DataFrame:
         columns.
     """
     name = 'pi0'
-    if _skip_if_applied(df, name):
-        return df
+    if _skip_if_applied(indf, name):
+        return indf
 
     def _valid(s, sentinel=-999):
         return s.where(s != sentinel)
 
-    prim_E  = df.primshw.shw.reco_energy
-    sec_E   = df.secshw.shw.reco_energy
-    prim_dx = _valid(df.primshw.shw.dir.x)
-    prim_dy = _valid(df.primshw.shw.dir.y)
-    prim_dz = _valid(df.primshw.shw.dir.z)
-    sec_dx  = _valid(df.secshw.shw.dir.x)
-    sec_dy  = _valid(df.secshw.shw.dir.y)
-    sec_dz  = _valid(df.secshw.shw.dir.z)
+    prim_E  = indf.primshw.shw.reco_energy
+    sec_E   = indf.secshw.shw.reco_energy
+    prim_dx = _valid(indf.primshw.shw.dir.x)
+    prim_dy = _valid(indf.primshw.shw.dir.y)
+    prim_dz = _valid(indf.primshw.shw.dir.z)
+    sec_dx  = _valid(indf.secshw.shw.dir.x)
+    sec_dy  = _valid(indf.secshw.shw.dir.y)
+    sec_dz  = _valid(indf.secshw.shw.dir.z)
 
     cos2angle  = prim_dx*sec_dx + prim_dy*sec_dy + prim_dz*sec_dz
     open_angle = np.degrees(np.arccos(cos2angle.clip(-1, 1)))
@@ -377,7 +382,7 @@ def add_pi0(df: pd.DataFrame) -> pd.DataFrame:
     pi0_mag_alt = 0.135 * np.sqrt(np.where(_arg >= 0, _arg, np.nan))
 
     def _c(*parts):
-        return _col(df, *parts)
+        return _col(indf, *parts)
 
     new_cols = pd.DataFrame({
         _c('pi0',    'cos2angle'):        cos2angle,
@@ -398,7 +403,7 @@ def add_pi0(df: pd.DataFrame) -> pd.DataFrame:
         _c('pi0',    'dir', 'x'):         pi0_dx,
         _c('pi0',    'dir', 'y'):         pi0_dy,
         _c('pi0',    'dir', 'z'):         pi0_dz,
-    }, index=df.index)
+    }, index=indf.index)
 
-    df = pd.concat([df, new_cols], axis=1)
+    df = pd.concat([indf, new_cols], axis=1)
     return _mark_applied(df, name)
