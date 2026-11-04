@@ -35,6 +35,8 @@ Everything downstream (``select``, ``plotting``, ``syst``) reads from here.
                       fn=partial(cut_muon_rejection, max_track_length=100))
 """
 
+from __future__ import annotations
+
 import numpy as np
 import pandas as pd
 import seaborn as sns
@@ -44,7 +46,7 @@ from functools import partial
 from . import config
 from .classes import CutSpec, VariableConfig
 from .selection import modify_cut, drop_cuts, select
-from .utils import ensure_lexsorted
+from .utils import ensure_lexsorted, get_hist1d
 from makedf.util import *
 from pyanalib.pandas_helpers import *
 
@@ -67,6 +69,8 @@ __all__ = [
     'DEFAULT_CUTS', 'SIDEBAND_CUTS',
     # truth categorisation
     'define_signal', 'define_generic',
+    # category histogram fill functions (for plotting dispatch)
+    'fill_signal_category_hists', 'fill_mode_category_hists', 'fill_pdg_category_hists',
     # analysis variables
     'electron_energy', 'electron_direction',
 ]
@@ -156,6 +160,132 @@ mode_categories = {
     r"non $\nu$":    {"value": None, "color": "darkgray",       "filter": "non_nu"},
 }
 mode_dict = {k: v["value"] for k, v in mode_categories.items() if v["value"] is not None}
+
+# ---------------------------------------------------------------------------
+# Category histogram fill functions
+#
+# These live here (alongside the category dicts) so all category-related logic
+# is co-located.  ``plotting.py`` imports them and registers them in its
+# dispatch registry under the "signal", "mode", and "pdg" keys.
+#
+# Shared signature:
+#   fill_*(indf, categories, var, bins, overflow, weight_col, filter_col) -> np.ndarray
+#
+# ``filter_col`` is the DataFrame column used for filtering (pdg / mode).
+# It is ignored by ``fill_signal_category_hists``.
+# ---------------------------------------------------------------------------
+
+def fill_signal_category_hists(
+    indf: pd.DataFrame,
+    categories: dict,
+    var,
+    bins: np.ndarray,
+    overflow: bool,
+    weight_col,
+    filter_col=None,
+) -> np.ndarray:
+    """Fill per-category histograms by integer ``signal`` column value."""
+    out = np.zeros((len(categories), len(bins) - 1))
+    for i, entry in enumerate(categories.values()):
+        vals = entry["values"] if "values" in entry else [entry["value"]]
+        mask = indf.signal.isin(vals)
+        out[i] = get_hist1d(
+            data=indf[mask][var],
+            weights=indf[mask][weight_col] if weight_col is not None else None,
+            bins=bins, overflow=overflow,
+        )
+    return out
+
+
+def fill_mode_category_hists(
+    indf: pd.DataFrame,
+    categories: dict,
+    var,
+    bins: np.ndarray,
+    overflow: bool,
+    weight_col,
+    filter_col,
+) -> np.ndarray:
+    """Fill per-category histograms by GENIE interaction mode column."""
+    out = np.zeros((len(categories), len(bins) - 1))
+    this_nu    = indf[indf[filter_col] == indf[filter_col]]   # non-NaN rows
+    this_other = indf[indf[filter_col] != indf[filter_col]]   # NaN rows
+    for i, (_, entry) in enumerate(categories.items()):
+        if entry["value"] is not None:
+            this_cat = entry["value"]
+            subset = indf[indf[filter_col] == this_cat]
+            out[i] = get_hist1d(
+                data=subset[var],
+                weights=subset[weight_col] if weight_col is not None else None,
+                bins=bins, overflow=overflow,
+            )
+            this_nu = this_nu[this_nu[filter_col] != this_cat]
+        elif entry["filter"] == "other_nu":
+            out[i] = get_hist1d(
+                data=this_nu[var],
+                weights=this_nu[weight_col] if weight_col is not None else None,
+                bins=bins, overflow=overflow,
+            )
+        elif entry["filter"] == "non_nu":
+            out[i] = get_hist1d(
+                data=this_other[var],
+                weights=this_other[weight_col] if weight_col is not None else None,
+                bins=bins, overflow=overflow,
+            )
+    return out
+
+
+def fill_pdg_category_hists(
+    indf: pd.DataFrame,
+    categories: dict,
+    var,
+    bins: np.ndarray,
+    overflow: bool,
+    weight_col,
+    filter_col,
+) -> np.ndarray:
+    """Fill per-category histograms by leading-particle PDG code column."""
+    out = np.zeros((len(categories), len(bins) - 1))
+    process_col     = tuple(list(filter_col)[:-1] + ['start_process'])
+    this_nu_df      = indf[indf.signal <  signal_dict['cosmic']]
+    this_cosmic_df  = indf[indf.signal == signal_dict['cosmic']]
+    this_offbeam_df = indf[indf.signal == signal_dict['offbeam']]
+    if process_col in indf.columns:
+        where_notprim = (
+            (abs(this_nu_df[filter_col]) == 11)
+            & (this_nu_df[process_col] != 0)
+        )
+    else:
+        where_notprim = pd.Series(False, index=this_nu_df.index)
+    this_notprim_df = this_nu_df[where_notprim]
+    this_nu_df      = this_nu_df[~where_notprim]
+    this_other      = this_nu_df.copy()
+    _pdg_populations = {
+        "notprim": this_notprim_df,
+        "cosmic":  this_cosmic_df,
+        "offbeam": this_offbeam_df,
+    }
+    for i, (_, entry) in enumerate(categories.items()):
+        if entry["pdg"] is not None:
+            pdg_value = entry["pdg"]
+            pdg_df = this_nu_df[abs(this_nu_df[filter_col]) == pdg_value].sort_index()
+            out[i] = get_hist1d(
+                data=pdg_df[var],
+                weights=pdg_df[weight_col] if weight_col is not None else None,
+                bins=bins, overflow=overflow,
+            )
+            this_other = this_other[abs(this_other[filter_col]) != pdg_value]
+        else:
+            filt = entry["filter"]
+            pop = _pdg_populations.get(filt, this_other if filt == "other_nu" else None)
+            if pop is not None and len(pop) != 0:
+                out[i] = get_hist1d(
+                    data=pop[var],
+                    weights=pop[weight_col] if weight_col is not None else None,
+                    bins=bins, overflow=overflow,
+                )
+    return out
+
 
 category_dict_signal = {
     'GENIE':        {'color': 'C0',        'label': 'GENIE', 'line': '-'},

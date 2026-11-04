@@ -28,6 +28,7 @@ except Exception:
 __all__ = [
     'annotate_sbnd',
     'annotate_chisq',
+    'register_category_type',
     'plot_var',
     'plot_var_pdg',
     'data_plot_overlay',
@@ -43,7 +44,9 @@ from .analysis import (signal_dict, signal_categories, signal_categories_externa
                        generic_dict, generic_categories,
                        pdg_categories,
                        mode_dict, mode_categories,
-                       detvar_subcat_dict)
+                       detvar_subcat_dict,
+                       fill_signal_category_hists, fill_mode_category_hists,
+                       fill_pdg_category_hists)
 from .utils import ensure_lexsorted
 from .syst import get_syst
 from .utils import get_hist1d
@@ -300,6 +303,71 @@ def annotate_chisq(
     )
 
 
+# ---------------------------------------------------------------------------
+# Category fill dispatch registry
+#
+# Maps a string key to a fill function with signature:
+#   fn(indf, categories, var, bins, overflow, weight_col, filter_col) -> np.ndarray
+#
+# Built-in types ("signal", "mode", "pdg") are registered at module load.
+# Users can add custom types with register_category_type().
+# ---------------------------------------------------------------------------
+
+_CATEGORY_DISPATCH: dict = {}
+
+
+def register_category_type(key: str, fn) -> None:
+    """Register a custom category fill function under *key*.
+
+    The function must have the signature::
+
+        fn(indf, categories, var, bins, overflow, weight_col, filter_col) -> np.ndarray
+
+    where ``filter_col`` is the DataFrame column used for filtering (e.g., PDG
+    or interaction-mode column); it is ignored by the built-in ``"signal"`` type.
+
+    Parameters
+    ----------
+    key : str
+        Identifier used as ``category_type`` in :func:`plot_var`.
+    fn : callable
+        Fill function; see signature above.
+    """
+    _CATEGORY_DISPATCH[key] = fn
+
+
+register_category_type("signal", fill_signal_category_hists)
+register_category_type("mode",   fill_mode_category_hists)
+register_category_type("pdg",    fill_pdg_category_hists)
+
+
+def _fill_category_hists(
+    indf: pd.DataFrame,
+    var: tuple | str,
+    bins: np.ndarray,
+    overflow: bool,
+    weight_col,
+    categories: dict,
+    category_type: str = "signal",
+    filter_col=None,
+) -> np.ndarray:
+    """Fill per-category histograms for ``plot_var`` via the dispatch registry.
+
+    Returns
+    -------
+    np.ndarray, shape (n_categories, n_bins - 1)
+        Raw (un-scaled) weighted counts per category per bin.
+    """
+    fn = _CATEGORY_DISPATCH.get(category_type)
+    if fn is None:
+        raise ValueError(
+            f"Unknown category_type {category_type!r}. "
+            f"Available: {list(_CATEGORY_DISPATCH)}. "
+            "Register new types with register_category_type()."
+        )
+    return fn(indf, categories, var, bins, overflow, weight_col, filter_col)
+
+
 def plot_var(indf: pd.DataFrame,
              var: tuple | str,
              bins: np.ndarray,
@@ -349,9 +417,6 @@ def plot_var(indf: pd.DataFrame,
         ``target_pot / mcbnb_pot`` to move the plot onto ``target_pot``.
     normalize : bool, default False
         If True, normalize histograms so the integral equals 1 (uses bin widths).
-    mult_factor : float, default 1.0
-        Extra multiplicative factor applied to the first category only. Intended for
-        quick visual scaling; error propagation is not adjusted.
     cut_val : list of float, optional
         x-values at which to draw vertical dashed cut lines.
     plot_err : bool, default True
@@ -413,7 +478,6 @@ def plot_var(indf: pd.DataFrame,
     percents        = _p.get('percents', False)
     scale           = _p.get('scale', 1.0)
     normalize       = _p.get('normalize', False)
-    mult_factor     = _p.get('mult_factor', 1.0)
     cut_val         = _p.get('cut_val', None)
     plot_err        = _p.get('plot_err', True)
     systs           = _p.get('systs', None)
@@ -452,69 +516,19 @@ def plot_var(indf: pd.DataFrame,
     systs_err   = np.zeros(len(bins)-1)
     total_cov   = np.zeros((len(bins)-1, len(bins)-1))
 
-    if not pdg and not mode:
-        for i, (key, entry) in enumerate(categories.items()):
-            vals = entry["values"] if "values" in entry else [entry["value"]]
-            mask = indf.signal.isin(vals)
-            hists[i] = get_hist1d(data=indf[mask][var],
-                                  weights=indf[mask][_weight_col] if _weight_col is not None else None,
-                                  bins=bins, overflow=overflow)
-
+    if pdg:
+        _category_type = "pdg"
+        _filter_col    = pdg_col
     elif mode:
-        this_nu    = indf[indf[mode_col] == indf[mode_col]]
-        this_other = indf[indf[mode_col] != indf[mode_col]]
-        for i, (key, entry) in enumerate(categories.items()):
-            if entry["value"] is not None:
-                this_cat = entry["value"]
-                hists[i] = get_hist1d(data=indf[indf[mode_col]==this_cat][var],
-                                      weights=indf[indf[mode_col]==this_cat][_weight_col] if _weight_col is not None else None,
-                                      bins=bins, overflow=overflow)
-                this_nu = this_nu[this_nu[mode_col] != this_cat]
-            elif entry["filter"] == "other_nu":
-                hists[i] = get_hist1d(data=this_nu[var],
-                                      weights=this_nu[_weight_col] if _weight_col is not None else None,
-                                      bins=bins, overflow=overflow)
-            elif entry["filter"] == "non_nu":
-                hists[i] = get_hist1d(data=this_other[var],
-                                      weights=this_other[_weight_col] if _weight_col is not None else None,
-                                      bins=bins, overflow=overflow)
-    elif pdg:
-        process_col = tuple(list(pdg_col)[:-1] + ['start_process'])
-        # other_df stores any particles that we don't specify the pdg of
-        this_nu_df      = indf[indf.signal <  signal_dict['cosmic']]#.sort_index()
-        this_cosmic_df  = indf[indf.signal == signal_dict['cosmic']]#.sort_index()
-        this_offbeam_df = indf[indf.signal == signal_dict['offbeam']]#.sort_index()
-        # really only want to see electrons that are
-        # primaries from a FV neutrino interaction
-        if process_col in indf.columns:
-            where_notprim = ((abs(this_nu_df[pdg_col])==11) &
-                              (this_nu_df[process_col] != 0))
-        else:
-            where_notprim = pd.Series(False, index=this_nu_df.index)
-        this_notprim_df   = this_nu_df[where_notprim]
-        this_nu_df         = this_nu_df[~where_notprim]
-        this_other         = this_nu_df.copy()
-
-        _pdg_populations = {
-            "notprim": this_notprim_df,
-            "cosmic":   this_cosmic_df,
-            "offbeam":  this_offbeam_df,
-        }
-        for i, (key, entry) in enumerate(categories.items()):
-            if entry["pdg"] is not None:
-                pdg_value = entry["pdg"]
-                pdg_df = this_nu_df[abs(this_nu_df[pdg_col])==pdg_value].sort_index()
-                hists[i] = get_hist1d(data=pdg_df[var],
-                                      weights=pdg_df[_weight_col] if _weight_col is not None else None,
-                                      bins=bins, overflow=overflow)
-                this_other = this_other[abs(this_other[pdg_col])!=pdg_value]
-            else:
-                filt = entry["filter"]
-                pop = _pdg_populations.get(filt, this_other if filt == "other_nu" else None)
-                if pop is not None and len(pop) != 0:
-                    hists[i] = get_hist1d(data=pop[var],
-                                          weights=pop[_weight_col] if _weight_col is not None else None,
-                                          bins=bins, overflow=overflow)
+        _category_type = "mode"
+        _filter_col    = mode_col
+    else:
+        _category_type = "signal"
+        _filter_col    = None
+    hists[:] = _fill_category_hists(
+        indf, var, bins, overflow, _weight_col,
+        categories, _category_type, _filter_col,
+    )
     
     # Verify every row in df contributed to exactly one category bin.
     # Mismatched filter keys, unhandled signal values, or accidental row drops
@@ -534,10 +548,7 @@ def plot_var(indf: pd.DataFrame,
             stacklevel=2,
         )
 
-    # ! THIS ASSUMES that the PDG of interest and the signal type of interest are both index 0
-    # ! e.g. for nueCC (signal==0), e- is the first entry in the pdg_dict
-    hists    *= scale
-    hists[0] = mult_factor*hists[0]
+    hists *= scale
 
     # storing the sum of each category in case we want to display it
     hist_counts = np.sum(hists,axis=1)
@@ -633,7 +644,6 @@ def plot_var(indf: pd.DataFrame,
     for i, (key, entry) in enumerate(categories.items()):
         color      = entry["color"]
         plot_label = entry.get("label", key)
-        if (mult_factor!= 1.0) & (i==0): plot_label +=  f" [x{mult_factor}]"
         if counts: plot_label += f" ({int(hist_counts[i]):,})" if hist_counts[i] < 1e6 else f"({hist_counts[i]:.2e})"
         if percents: plot_label += f" ({hist_counts[i]/np.sum(hist_counts)*100:.1f}%)"
         bottom=steps[i-1] if i>0 else 0
@@ -689,8 +699,7 @@ def plot_var(indf: pd.DataFrame,
     ax.set_xlabel(_var_str) if xlabel == "" else ax.set_xlabel(xlabel)
     ax.set_ylabel("Counts") if ylabel == "" else ax.set_ylabel(ylabel)
     ax.set_title (_var_str) if title  == "" else ax.set_title (title)
-    # annotate_sbnd(ax, internal=internal)
-    
+
     if bin_labels is not None:
         ax.set_xticks(bins)
         ax.set_xticklabels(bin_labels)
@@ -714,7 +723,7 @@ def plot_var_pdg(**args):
     """
     return plot_var(pdg=True,**args)
 
-def data_plot_overlay(df: pd.DataFrame,
+def data_plot_overlay(indf: pd.DataFrame,
                       var: str | tuple,
                       bins: list[float] | np.ndarray,
                       ax = None,
@@ -724,7 +733,7 @@ def data_plot_overlay(df: pd.DataFrame,
 
     Parameters
     ----------
-    df : pandas.DataFrame
+    indf : pandas.DataFrame
         Dataframe containing the data to plot.
     var : str | tuple
         Column name (or multi-index tuple) to histogram.
@@ -749,6 +758,7 @@ def data_plot_overlay(df: pd.DataFrame,
     if ax is None:
         ax = plt.gca()
 
+    df = indf
     if isinstance(df, pd.DataFrame):
         df = ensure_lexsorted(df, axis=0)
         df = ensure_lexsorted(df, axis=1)
@@ -857,7 +867,7 @@ def plot_mc_data(mc_df: pd.DataFrame,
 
     # Data is always plotted as raw counts; when normalize=True, MC is scaled so
     # its area matches the data area rather than dividing data by its own integral.
-    data_args = dict(df=data_df, var=var, bins=bins, ax=ax_main, normalize=False, overflow=overflow)
+    data_args = dict(indf=data_df, var=var, bins=bins, ax=ax_main, normalize=False, overflow=overflow)
     data_hist, data_err, data_plot = data_plot_overlay(**data_args)
 
     mc_kwargs = dict(kwargs)
@@ -932,8 +942,6 @@ def plot_mc_data(mc_df: pd.DataFrame,
         _leg_kw = {'ncol': 2, 'loc': 'upper right'}
         _leg_kw.update(_p.get('legend_kwargs') or {})
         _reorder_legend_data_first(ax_main, _leg_kw)
-
-    # annotate_sbnd(ax_main, internal=_p.get('internal', True))
 
     if savefig!="":
         plt.savefig(savefig,bbox_inches='tight')
@@ -1255,7 +1263,6 @@ def plot_mc_data_ccbc(
     ax_main.legend(**_leg_kw).set_zorder(_TEXT_ZORDER)
     if data_first:
         _reorder_legend_data_first(ax_main, _leg_kw)
-    # annotate_sbnd(ax_main, internal=internal)
 
     if annot and ann_lines:
         _annotate_below_legend(fig, ax_main, "\n".join(ann_lines),
@@ -1361,7 +1368,6 @@ def plot_detvar(
     ax_main.set_ylabel(ylabel)
     ax_main.set_title(key)
     ax_main.legend()
-    # annotate_sbnd(ax_main, internal=internal)
     if norm_lines:
         _annotate_below_legend(fig, ax_main, "\n".join(norm_lines))
 

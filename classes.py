@@ -207,7 +207,6 @@ class PlottingConfig:
     percents: bool = False
     scale: float = 1.0
     normalize: bool = False
-    mult_factor: float = 1.0
     cut_val: list[float] | None = None
     plot_err: bool = True
     systs: bool | SystematicsInput | SystematicsOutput | None = None
