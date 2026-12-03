@@ -114,7 +114,9 @@ signal_dict = {k: v["value"] for k, v in signal_categories.items()}
 
 # Simplified category scheme for external plots.  Each entry carries "values" (a list of
 # signal_dict integers) rather than a single "value", so multiple internal categories are
-# folded into one stack without modifying the signal column on the dataframe.
+# folded into one stack without modifying the signal column on the dataframe. An optional
+# "mask" callable (indf -> bool Series) further restricts an entry; see
+# fill_signal_category_hists.
 signal_categories_external = {
     "nueCC":        {"values": [0],    "label": r"CC $\nu_e$",         "color": "C0"},
     "numuCCpi0":    {"values": [1],    "label": r"CC $\nu_\mu\pi^0$",  "color": "C1"},
@@ -184,11 +186,21 @@ def fill_signal_category_hists(
     weight_col,
     filter_col=None,
 ) -> np.ndarray:
-    """Fill per-category histograms by integer ``signal`` column value."""
+    """Fill per-category histograms by integer ``signal`` column value.
+
+    Each entry selects rows with ``signal`` in ``"values"`` (or equal to
+    ``"value"``). An optional ``"mask"`` callable, receiving ``indf`` and
+    returning a boolean Series/array, further restricts that selection — e.g.
+    to split one signal value into display sub-stacks without relabeling the
+    ``signal`` column. Masks on entries sharing a value are not checked for
+    completeness or overlap.
+    """
     out = np.zeros((len(categories), len(bins) - 1))
     for i, entry in enumerate(categories.values()):
         vals = entry["values"] if "values" in entry else [entry["value"]]
         mask = indf.signal.isin(vals)
+        if "mask" in entry:
+            mask = mask & np.asarray(entry["mask"](indf), dtype=bool)
         out[i] = get_hist1d(
             data=indf[mask][var],
             weights=indf[mask][weight_col] if weight_col is not None else None,
@@ -288,27 +300,27 @@ def fill_pdg_category_hists(
 
 
 category_dict_signal = {
-    'GENIE':        {'color': 'C0',        'label': 'GENIE', 'line': '-'},
+    'GENIE':        {'color': 'C0',        'label': 'Cross section', 'line': '-'},
     'Flux':         {'color': 'seagreen',  'label': 'Flux', 'line': '-'},
-    'DetVar':       {'color': 'orange',    'label': 'Detector Variations', 'line': '-'},
-    'Geant4':       {'color': 'red',       'label': 'G4', 'line': '-'},
-    'BeamExposure': {'color': 'deeppink',  'label': 'Beam Exposure', 'line': '-'},
-    'NTargets':     {'color': 'purple',    'label': 'NTargets', 'line': '-'},
+    'DetVar':       {'color': 'orange',    'label': 'Detector variations', 'line': '-'},
+    'Geant4':       {'color': 'red',       'label': 'Particle re-interactions', 'line': '-'},
+    'BeamExposure': {'color': 'deeppink',  'label': 'Beam exposure', 'line': '-'},
+    'NTargets':     {'color': 'purple',    'label': 'Number of targets', 'line': '-'},
     'Cosmic':       {'color': 'sienna',    'label': 'Cosmic', 'line': '-'},
     'MCstat':       {'color': 'slategray', 'label': 'MC statistics', 'line': '-'},
-    'Datastat':     {'color': 'gray',      'label': 'Data statistics\n[proj. 1e20 POT]', 'line': '--'},
+    'Datastat':     {'color': 'gray',      'label': 'Data statistics', 'line': '--'},
 }
 
 category_dict_control = {
-    'GENIE':        {'color': 'navy',            'label': 'GENIE', 'line': '-'},
+    'GENIE':        {'color': 'navy',            'label': 'Cross section', 'line': '-'},
     'Flux':         {'color': 'darkgreen',       'label': 'Flux', 'line': '-'},
-    'DetVar':       {'color': 'darkorange',      'label': 'Detector Variations', 'line': '-'},
-    'Geant4':       {'color': 'firebrick',       'label': 'G4', 'line': '-'},
-    'BeamExposure': {'color': 'mediumvioletred', 'label': 'Beam Exposure', 'line': '-'},
-    'NTargets':     {'color': 'rebeccapurple',   'label': 'NTargets', 'line': '-'},
+    'DetVar':       {'color': 'darkorange',      'label': 'Detector variations', 'line': '-'},
+    'Geant4':       {'color': 'firebrick',       'label': 'Particle re-interactions', 'line': '-'},
+    'BeamExposure': {'color': 'mediumvioletred', 'label': 'Beam exposure', 'line': '-'},
+    'NTargets':     {'color': 'rebeccapurple',   'label': 'Number of targets', 'line': '-'},
     'Cosmic':       {'color': 'saddlebrown',     'label': 'Cosmic', 'line': '-'},
     'MCstat':       {'color': 'slategray',       'label': 'MC statistics', 'line': '-'},
-    'Datastat':     {'color': 'gray',            'label': 'Data statistics\n[proj. 1e20 POT]', 'line': '--'},
+    'Datastat':     {'color': 'gray',            'label': 'Data statistics', 'line': '--'},
 }
 
 # Subcategory breakdown dict for DetVar — use with plot_syst_breakdown(..., show_subcategories=True).
@@ -331,8 +343,9 @@ detvar_subcat_dict = {
 with uproot.open(config.FLUX_FILE_NEW) as f:
     nue_flux  = f["flux_sbnd_nue"].to_numpy()
     anue_flux = f["flux_sbnd_anue"].to_numpy()
-    flux_vals = nue_flux[0] + anue_flux[0]             # nue + nuebar
-integrated_flux = flux_vals.sum()                      # cm^-2 POT^-1
+
+flux_vals = nue_flux[0] + anue_flux[0]             # nue + nuebar
+integrated_flux = flux_vals.sum()                  # cm^-2 POT^-1
 
 POT_NORM_UNC  = 0.02  # fractional uncertainty on beam exposure (POT counting)
 NTARGETS_UNC  = 0.01  # fractional uncertainty on number of Ar targets

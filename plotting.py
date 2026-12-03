@@ -49,12 +49,24 @@ from .analysis import (signal_dict, signal_categories, signal_categories_externa
                        fill_pdg_category_hists)
 from .utils import ensure_lexsorted
 from .syst import get_syst
-from .utils import get_hist1d
+from .utils import get_hist1d, _data_first
 from .classes import PlottingConfig, VariableConfig, SystematicsInput, SystematicsOutput
 
 # Kept above any per-plot zorder used for stairs, error bands, cut lines, and data
 # markers so legends and annotations always sit on top of cut_val dashed lines.
 _TEXT_ZORDER = 10_000
+
+
+def _blend_on_white(rgba):
+    """Return opaque RGB equivalent of ``rgba`` composited over a white background.
+
+    Used so hatched patches can carry an opaque fill — the PDF backend's /CA
+    group applied to translucent patches otherwise attenuates hatch strokes
+    to the point of invisibility on both the main artist and the legend swatch.
+    """
+    r, g, b, a = rgba
+    return (a * r + (1 - a), a * g + (1 - a), a * b + (1 - a), 1.0)
+
 
 def _get_weight_column(df: pd.DataFrame):
     """Return the weights_mc column key in df (flat or MultiIndex), or None."""
@@ -78,6 +90,19 @@ def _clipped_minor_locator(xmin, xmax):
             locs = super().__call__()
             return locs[(locs >= xmin) & (locs <= xmax)]
     return _L()
+
+
+def _format_sci(val: float, decimals: int = 2) -> str:
+    """Render a scalar in ``mantissa × 10^exp`` form as a LaTeX math string."""
+    if val == 0:
+        return "0"
+    mantissa, exp = f"{val:.{decimals}e}".split("e")
+    return rf"${mantissa} \times 10^{{{int(exp)}}}$"
+
+
+def _syst_legend_title(show_norm_pct: bool) -> str:
+    """Legend title shared by the systematic-breakdown plots."""
+    return "Uncertainty Sources\n(Normalization %)" if show_norm_pct else "Uncertainty Sources"
 
 
 def _annotate_below_legend(
@@ -130,12 +155,39 @@ def _annotate_below_legend(
 def _reorder_legend_data_first(ax: plt.Axes, leg_kw: dict) -> None:
     """Move the 'data' legend entry to the front without changing other order."""
     handles, labels = ax.get_legend_handles_labels()
-    idx = next((i for i, l in enumerate(labels) if l.lower().startswith('data')), None)
-    if idx is not None and idx != 0:
-        order = [idx] + [i for i in range(len(labels)) if i != idx]
-        ax.legend(
-            [handles[i] for i in order], [labels[i] for i in order], **leg_kw
-        ).set_zorder(_TEXT_ZORDER)
+    new_h, new_l = _data_first(handles, labels)
+    if new_l != labels:
+        ax.legend(new_h, new_l, **leg_kw).set_zorder(_TEXT_ZORDER)
+
+
+def _legend_by_columns(
+    ax: plt.Axes,
+    leg_kw: dict,
+    columns: list[list[int]],
+    data_first: bool = True,
+) -> None:
+    """Draw the legend with explicit per-column contents.
+
+    ``columns`` is a list of columns, each a list of indices (top to bottom)
+    into the axes' legend entries — after the 'data' entry has been moved to
+    index 0 when ``data_first`` is True. Shorter columns are padded at the
+    bottom with invisible blank entries, since matplotlib fills legends
+    column-major and offers no direct per-column control.
+    """
+    handles, labels = ax.get_legend_handles_labels()
+    if data_first:
+        handles, labels = _data_first(handles, labels)
+    nrows = max(len(c) for c in columns)
+    blank = mpl.patches.Rectangle((0, 0), 1, 1, fill=False, edgecolor='none', visible=False)
+    new_h, new_l = [], []
+    for col in columns:
+        for i in col:
+            new_h.append(handles[i])
+            new_l.append(labels[i])
+        pad = nrows - len(col)
+        new_h.extend([blank] * pad)
+        new_l.extend([""] * pad)
+    ax.legend(new_h, new_l, **{**leg_kw, 'ncols': len(columns)}).set_zorder(_TEXT_ZORDER)
 
 
 def _draw_step_band(
@@ -184,12 +236,15 @@ def _draw_ratio_panel(
         mc_contrib = np.where(mc_tot > 0, mc_total_err / mc_tot, 0.0)
 
     ax_sub.errorbar(bin_centers, ratio, yerr=ratio_err, lw=1.0,
-                    fmt='s', markersize=3, color='black', zorder=1e3)
+                    capsize=2, elinewidth=1,
+                    fmt='s', markersize=2, color='black', zorder=1e3)
     _draw_step_band(ax_sub, bins, mc_contrib,
-                    color=mpl.colors.to_rgba("gray", 0.4), lw=0.0)
+                    color=mpl.colors.to_rgba("gray", 0.25), lw=0.0)
     ax_sub.axhline(1, color='red', linestyle='--', linewidth=1, zorder=0)
     ax_sub.set_ylim(ratio_min, ratio_max)
-    ax_sub.set_ylabel("Data/Pred")
+    ax_sub.set_ylabel("Data/Pred.")
+    ax_sub.grid(True, which='major', linewidth=0.8, alpha=0.75, linestyle='--')
+    ax_sub.grid(True, which='minor', linewidth=0.8, alpha=0.5, linestyle=':')
     if xlim is not None:
         ax_sub.set_xlim(*xlim)
 
@@ -201,7 +256,7 @@ def _ratio_annotation_lines(
     mc_cov: np.ndarray,
     mc_stat_err_bin: np.ndarray,
 ) -> list[str]:
-    """Build the shared "ΣData/Pred ± stat ± syst" and "χ²/ndf" annotation lines.
+    """Build the shared "ΣData/Pred. ± stat ± syst" and "χ²/ndf" annotation lines.
 
     ``mc_cov`` must be the full scaled MC covariance, with the MC-stat term
     already on the diagonal (``mc_stat_err_bin`` supplies the per-bin scaled
@@ -225,7 +280,7 @@ def _ratio_annotation_lines(
         syst_var    = max(0.0, float(np.sum(mc_cov)) - float(np.sum(mc_stat_err_bin ** 2)))
         syst_err    = np.sqrt(syst_var) * prop
         lines.append(
-            rf"$\Sigma$ Data/Pred = {total_ratio:.2f}"
+            rf"$\Sigma$ Data/Pred. = {total_ratio:.2f}"
             rf" $\pm$ {stat_err:.2f} (stat.)"
             rf" $\pm$ {syst_err:.2f} (syst.)"
         )
@@ -383,7 +438,9 @@ def plot_var(indf: pd.DataFrame,
     - default: stack by interaction type (``signal_categories``).
     - ``categories=<dict>``: use any custom category dict, including ``generic_categories``,
       ``signal_categories_external``, or a user-defined scheme. Entries may carry either
-      ``"value"`` (int) or ``"values"`` (list of ints) for multi-signal-type merging.
+      ``"value"`` (int) or ``"values"`` (list of ints) for multi-signal-type merging,
+      plus an optional ``"mask"`` callable (``indf -> bool Series``) that further
+      restricts the entry, e.g. to split nueCC by ``df.slc.truth.pdg`` for display.
     - ``pdg=True``: stack by leading-particle PDG code (``pdg_categories``).
     - ``mode=True``: stack by GENIE interaction mode (``mode_categories``).
 
@@ -454,7 +511,7 @@ def plot_var(indf: pd.DataFrame,
         If True, fold values above ``bins[-1]`` into the last bin.
     legend_kwargs : dict, optional
         Forwarded to ``ax.legend()``, overriding the defaults
-        ``{ncol: 2, loc: 'upper right'}``.
+        ``{ncols: 2, loc: 'upper right'}``.
 
     Returns
     -------
@@ -649,17 +706,23 @@ def plot_var(indf: pd.DataFrame,
         bottom=steps[i-1] if i>0 else 0
         # steps needs the first entry to be repeated!
         steps[i] = np.insert(hists[i], obj=0, values=hists[i][0]) + bottom
-        ax.fill_between(bins, bottom, steps[i], step="pre", 
-                         facecolor=mpl.colors.to_rgba(color,alpha),
-                         edgecolor=mpl.colors.to_rgba(color,1.0),  
-                         lw=1.5, 
-                         hatch=hatch[i],zorder=(ncategories-i),label=plot_label)
+        # Use an opaque, pre-blended facecolor so hatches render correctly in
+        # the PDF backend (the /CA group applied to translucent faces otherwise
+        # attenuates hatch strokes to the point of invisibility). Visually the
+        # blended opaque color is indistinguishable from the translucent one
+        # on a white axes background. Legend handles then auto-render correctly
+        # from these labeled patches — no proxy needed.
+        ax.fill_between(bins, bottom, steps[i], step="pre",
+                         facecolor=_blend_on_white(mpl.colors.to_rgba(color, alpha)),
+                         edgecolor=mpl.colors.to_rgba(color, 0.99),
+                         lw=1, hatch=hatch[i],
+                         zorder=(ncategories - i), label=plot_label)
     
     if plot_err:
-        systs_options = {"step": "pre", "color": mpl.colors.to_rgba("gray", alpha=0.75),
-                         "lw": 0.0, "facecolor": "none", "hatch": "xxx",
+        systs_options = {"step": "pre", "color": _blend_on_white(mpl.colors.to_rgba("gray", alpha=0.75)),
+                         "lw": 0.0, "facecolor": "none", "hatch": "//////",
                          "zorder": ncategories + 1}
-        stats_options = {"step": "pre", "color": mpl.colors.to_rgba("gray", alpha=0.9),
+        stats_options = {"step": "pre", "color": _blend_on_white(mpl.colors.to_rgba("gray", alpha=0.9)),
                          "lw": 0.0, "facecolor": "none", "hatch": "....",
                          "zorder": ncategories + 1}
 
@@ -672,7 +735,7 @@ def plot_var(indf: pd.DataFrame,
             combined_err = np.sqrt(systs_err**2 + stats_err**2)
             _band_label = err_band_label or (
                 "MC stat.+syst.\n(GENIE+Flux+G4)"
-                if _syst_source == 'reweight_only' else "MC stat.+syst."
+                if _syst_source == 'reweight_only' else "MC+Cosmic\nTotal Uncertainty"
             )
             _draw_step_band(ax, bins, combined_err, center=steps[-1],
                             label=_band_label, **systs_options)
@@ -706,8 +769,10 @@ def plot_var(indf: pd.DataFrame,
     else:
         ax.xaxis.set_minor_locator(_clipped_minor_locator(bins[0], bins[-1]))
 
-    # Apply legend with custom kwargs
-    default_legend_kwargs = {'ncol': 2, 'loc': 'upper right'}
+    # Apply legend with custom kwargs. Since stacks now use opaque pre-blended
+    # facecolors, the auto-registered handles carry both fill and hatch and
+    # render correctly in both the Agg (screen/PNG) and PDF backends.
+    default_legend_kwargs = {'ncols': 2, 'loc': 'upper right'}
     if legend_kwargs:
         default_legend_kwargs.update(legend_kwargs)
     legend = ax.legend(**default_legend_kwargs)
@@ -776,7 +841,10 @@ def data_plot_overlay(indf: pd.DataFrame,
         errors = errors / total_integral
     
     bin_centers = 0.5*(bins[1:] + bins[:-1])
-    plot = ax.errorbar(bin_centers, hist, yerr=errors, fmt='.',color='black',zorder=1e3,label=label)
+    plot = ax.errorbar(
+        bin_centers, hist, yerr=errors,
+        capsize=2, elinewidth=1,
+        fmt='.', markersize=5, color='black',zorder=1e3,label=label)
     return hist, errors, plot
 
 def plot_mc_data(mc_df: pd.DataFrame,
@@ -939,7 +1007,7 @@ def plot_mc_data(mc_df: pd.DataFrame,
         ax_main.set_ylim(top=ax_main.get_ylim()[1] * ylim_scale)
 
     if data_first:
-        _leg_kw = {'ncol': 2, 'loc': 'upper right'}
+        _leg_kw = {'ncols': 2, 'loc': 'upper right'}
         _leg_kw.update(_p.get('legend_kwargs') or {})
         _reorder_legend_data_first(ax_main, _leg_kw)
 
@@ -978,12 +1046,14 @@ def plot_mc_data_ccbc(
     bkg_label: str = "Background (w/ CCBC)",
     signal_color: str = "C0",
     bkg_color: str = "C1",
+    signal_split: dict | None = None,
     counts: bool = False,
     percents: bool = False,
     data_first: bool = True,
     cut_val: list | None = None,
     bin_labels: list | None = None,
     legend_kwargs: dict | None = None,
+    legend_columns: list[list[int]] | None = None,
     annot: bool = True,
     internal: bool = True,
     savefig: str = "",
@@ -1056,6 +1126,15 @@ def plot_mc_data_ccbc(
         Legend labels for the two stack categories.
     signal_color, bkg_color : str
         Fill colours for the two stack categories.
+    signal_split : dict, optional
+        Carve the signal stack into two sub-stacks for display. Dict with keys
+        ``mask`` (callable returning a boolean Series/array), ``label``,
+        ``color``, and optionally ``hatch`` (default ``"\\\\"``). The mask
+        receives the signal-only DataFrame (``mc_df[sig_mask]``), so a typical
+        use is ``lambda df: df.slc.truth.pdg == -12``. The per-bin sub-signal
+        fraction from ``mc_df`` is applied to the signal stack, so the split
+        never exceeds the signal stack. The CCBC covariance and total-error band
+        are unchanged — this is a visual split only.
     counts : bool, default False
         If True, append scaled event counts to each category's legend label.
     percents : bool, default False
@@ -1063,8 +1142,16 @@ def plot_mc_data_ccbc(
         legend label.
     cut_val : list of float, optional
         x-values for vertical dashed cut lines.
+    legend_kwargs : dict, optional
+        Forwarded to ``ax_main.legend()``, overriding ``ncols=2, loc='upper right'``.
+    legend_columns : list of list of int, optional
+        Explicit legend layout: one inner list per column, giving entry indices
+        top to bottom. Entry order is Data (when ``data_first``), Background,
+        [split sub-signal], Signal, Uncertainty band. Shorter columns are padded
+        with blank entries and ``ncols`` is set to ``len(legend_columns)``.
+        E.g. ``[[0, 1], [2, 3, 4]]`` puts 2 entries left and 3 right.
     annot : bool, default True
-        Annotate with integrated Data/Pred ratio and chi-sq / p-value.
+        Annotate with integrated Data/Pred. ratio and chi-sq / p-value.
     savefig : str, optional
         Path to save the figure; skipped when empty.
 
@@ -1173,34 +1260,81 @@ def plot_mc_data_ccbc(
     def _fmt_count(n):
         return f" ({int(n):,})" if n < 1e6 else f" ({n:.2e})"
 
+    # Optional sub-signal partition (display only). The per-bin sub-signal
+    # fraction is taken from mc_df[sig_mask] and applied to sig_hist, so the
+    # split stays within [0, sig_hist] even when sig_hist comes from Ps_output
+    # rather than from mc_df.
+    if signal_split is not None:
+        _sig_df  = mc_df[sig_mask]
+        sub_mask = signal_split["mask"](_sig_df)
+        _sig_w   = _sig_df[_weight_col] if _weight_col else None
+        _df_sig  = get_hist1d(data=_sig_df[var], weights=_sig_w,
+                              bins=bins, overflow=overflow)
+        _df_sub  = get_hist1d(data=_sig_df[sub_mask][var],
+                              weights=_sig_w[sub_mask] if _sig_w is not None else None,
+                              bins=bins, overflow=overflow)
+        sub_frac  = np.divide(_df_sub, _df_sig, out=np.zeros_like(_df_sig, dtype=float),
+                              where=_df_sig > 0)
+        sub_hist  = sig_hist * sub_frac
+        main_hist = sig_hist - sub_hist
+        sub_label = signal_split["label"]
+        sub_color = signal_split["color"]
+        sub_hatch = signal_split.get("hatch", "\\\\")
+    else:
+        main_hist = sig_hist
+        sub_hist  = None
+
     if counts:
-        signal_label = signal_label + _fmt_count(np.sum(sig_hist))
+        signal_label = signal_label + _fmt_count(np.sum(main_hist))
         bkg_label    = bkg_label    + _fmt_count(np.sum(bkg_hist))
+        if signal_split is not None:
+            sub_label = sub_label + _fmt_count(np.sum(sub_hist))
     if percents:
         _total = np.sum(sig_hist) + np.sum(bkg_hist)
         if _total > 0:
-            signal_label = signal_label + f" ({np.sum(sig_hist) / _total * 100:.1f}%)"
-            bkg_label    = bkg_label    + f" ({np.sum(bkg_hist) / _total * 100:.1f}%)"
+            signal_label = signal_label + f" ({np.sum(main_hist) / _total * 100:.1f}%)"
+            bkg_label    = bkg_label    + f" ({np.sum(bkg_hist)  / _total * 100:.1f}%)"
+            if signal_split is not None:
+                sub_label = sub_label + f" ({np.sum(sub_hist) / _total * 100:.1f}%)"
 
     # Stacked fill: background first (bottom), signal on top.
+    # zorder mirrors plot_var: bottom-of-stack sits on top in draw order so its
+    # edge is visible above the stacks above it; error band sits above all stacks.
     bkg_step = np.insert(bkg_hist, 0, bkg_hist[0])
     tot_step = np.insert(sig_hist + bkg_hist, 0, (sig_hist + bkg_hist)[0])
+    ncat     = 3 if signal_split is not None else 2
 
+    # Opaque pre-blended facecolors so any hatch strokes survive the PDF
+    # backend's /CA group (mirrors plot_var's treatment). Visually identical
+    # to the translucent colors on a white axes background.
     ax_main.fill_between(bins, 0,        bkg_step, step="pre",
-                         facecolor=mpl.colors.to_rgba(bkg_color, alpha),
-                         edgecolor=mpl.colors.to_rgba(bkg_color, 1.0),
-                         lw=1.5, label=bkg_label)
-    ax_main.fill_between(bins, bkg_step, tot_step, step="pre",
-                         facecolor=mpl.colors.to_rgba(signal_color, alpha),
-                         edgecolor=mpl.colors.to_rgba(signal_color, 1.0),
-                         lw=1.5, label=signal_label)
+                         facecolor=_blend_on_white(mpl.colors.to_rgba(bkg_color, alpha)),
+                         edgecolor=mpl.colors.to_rgba(bkg_color, 0.99),
+                         lw=1, label=bkg_label, zorder=ncat)
+    if signal_split is not None:
+        # Sub-signal stacked directly above background; main signal on top.
+        sub_step = np.insert(bkg_hist + sub_hist, 0, (bkg_hist + sub_hist)[0])
+        ax_main.fill_between(bins, bkg_step, sub_step, step="pre",
+                             facecolor=_blend_on_white(mpl.colors.to_rgba(sub_color, alpha)),
+                             edgecolor=mpl.colors.to_rgba(sub_color, 0.99),
+                             hatch=sub_hatch,
+                             lw=1, label=sub_label, zorder=ncat - 1)
+        ax_main.fill_between(bins, sub_step, tot_step, step="pre",
+                             facecolor=_blend_on_white(mpl.colors.to_rgba(signal_color, alpha)),
+                             edgecolor=mpl.colors.to_rgba(signal_color, 0.99),
+                             lw=1, label=signal_label, zorder=ncat - 2)
+    else:
+        ax_main.fill_between(bins, bkg_step, tot_step, step="pre",
+                             facecolor=_blend_on_white(mpl.colors.to_rgba(signal_color, alpha)),
+                             edgecolor=mpl.colors.to_rgba(signal_color, 0.99),
+                             lw=1, label=signal_label, zorder=ncat - 1)
 
     _err_label = ("MC+Cosmic\nTotal Uncertainty" if _use_outputs
                   else "MC stat.+syst.\n(GENIE+Flux+G4)")
     _draw_step_band(ax_main, bins, total_err, center=tot_step,
-                    color=mpl.colors.to_rgba("gray", 0.75),
-                    lw=0.0, facecolor="none", hatch="xxx",
-                    label=_err_label)
+                    color=_blend_on_white(mpl.colors.to_rgba("gray", 0.75)),
+                    lw=0.0, facecolor="none", hatch="//////",
+                    label=_err_label, zorder=ncat + 1)
 
     # Data overlay.
     data_hist   = get_hist1d(data=data_df[var], bins=bins, overflow=overflow)
@@ -1209,8 +1343,8 @@ def plot_mc_data_ccbc(
     data_count_label = (f" ({int(np.sum(data_hist)):,})" if np.sum(data_hist) < 1e6
                         else f" ({np.sum(data_hist):.2e})")
     ax_main.errorbar(bin_centers, data_hist, yerr=data_err,
-                     fmt='.', color='black', zorder=1e3,lw=1.0,
-                     markersize=5,
+                     fmt='.', color='black', zorder=1e3,
+                     markersize=5, capsize=2, elinewidth=1,
                      label="Data" + data_count_label)
 
     # Ratio panel.
@@ -1257,12 +1391,15 @@ def plot_mc_data_ccbc(
     if ylim_scale != 1.0:
         ax_main.set_ylim(bottom=0, top=ax_main.get_ylim()[1] * ylim_scale)
 
-    _leg_kw = {'ncol': 2, 'loc': 'upper right'}
+    _leg_kw = {'ncols': 2, 'loc': 'upper right'}
     if legend_kwargs:
         _leg_kw.update(legend_kwargs)
-    ax_main.legend(**_leg_kw).set_zorder(_TEXT_ZORDER)
-    if data_first:
-        _reorder_legend_data_first(ax_main, _leg_kw)
+    if legend_columns is not None:
+        _legend_by_columns(ax_main, _leg_kw, legend_columns, data_first=data_first)
+    else:
+        ax_main.legend(**_leg_kw).set_zorder(_TEXT_ZORDER)
+        if data_first:
+            _reorder_legend_data_first(ax_main, _leg_kw)
 
     if annot and ann_lines:
         _annotate_below_legend(fig, ax_main, "\n".join(ann_lines),
@@ -1531,7 +1668,7 @@ def plot_syst_category_breakdown(
             ax_cv = ax.twinx()
             ax_cv.stairs(cv_counts, bins, fill=True, alpha=0.25, color='steelblue', lw=0)
             ax_cv.set_ylim(bottom=0, top=np.max(cv_counts) * 1.25)
-            ax_cv.set_ylabel(f"Predicted Events ({_display_pot:.3g} POT)", color='steelblue', alpha=0.7)
+            ax_cv.set_ylabel(f"Predicted Events ({_format_sci(_display_pot)} POT)", color='steelblue', alpha=0.7)
             ax_cv.tick_params(axis='y', labelcolor='steelblue')
             ax_cv.set_zorder(ax.get_zorder() - 1)
             ax.set_facecolor('none')
@@ -1545,7 +1682,7 @@ def plot_syst_category_breakdown(
             if category not in cat.index:
                 continue
             style  = category_dict[category]
-            _label = (f"Data statistics\n[{_display_pot:.3g} POT]"
+            _label = (f"Data statistics\n[{_format_sci(_display_pot)} POT]"
                       if category == 'Datastat' else style['label'])
             _pct = f" ({sums.get(category, 0.):.1%})" if show_norm_pct else ""
             ax.stairs(
@@ -1565,10 +1702,9 @@ def plot_syst_category_breakdown(
 
     handles, labels = axes[0].get_legend_handles_labels()
     _trans = blended_transform_factory(fig.transFigure, axes[0].transAxes)
-    _legend_title = "Uncertainty Sources (Normalization %)" if show_norm_pct else "Uncertainty Sources"
     fig.legend(
         handles, labels,
-        title=_legend_title,
+        title=_syst_legend_title(show_norm_pct),
         loc='lower center',
         bbox_to_anchor=(0.5, 1.02),
         bbox_transform=_trans,
@@ -1804,7 +1940,7 @@ def plot_syst_summary(
             ax.stairs(
                 ds_unc * 100, bins,
                 lw=2.0, linestyle=_ds_style.get('line', ':'), color=_ds_style.get('color', 'C3'),
-                label=f"Data statistics\n[{_display_pot:.3g} POT]{_pct}",
+                label=f"Data statistics\n[{_format_sci(_display_pot)} POT]{_pct}",
             )
 
         # Total (stat + syst) line.
@@ -1828,6 +1964,6 @@ def plot_syst_summary(
                 ax.stairs(np.asarray(_ccbc_arr) * 100, bins, lw=2.5, color='black', label=_lbl)
 
         _finalize_syst_axis(ax, bins, xlabel, xsec, bin_labels, region_label)
-        ax.legend()
+        ax.legend(title=_syst_legend_title(show_norm_pct))
 
     return fig, axes

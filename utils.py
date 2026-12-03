@@ -92,9 +92,21 @@ def apply_event_mask(indf: pd.DataFrame, event_mask: str | None = None) -> pd.Da
     Raises
     ------
     ValueError
-        If event_mask is not one of the allowed values, or if the ``signal``
-        column is absent (``define_signal()`` must be called first).
+        If event_mask is not one of the allowed values, or if it is
+        'signal'/'background' and the ``signal`` column is absent
+        (``define_signal()`` must be called first). 'all'/None returns
+        ``indf`` unchanged without requiring the column.
     """
+    # Normalize: convert None to "all" and validate
+    if event_mask is None:
+        event_mask = "all"
+    if event_mask not in {"all", "signal", "background"}:
+        raise ValueError(
+            f"event_mask={event_mask!r} is not valid. Choose from: 'all', 'signal', 'background', or None"
+        )
+    if event_mask == "all":
+        return indf
+
     top_level = (
         indf.columns.get_level_values(0)
         if isinstance(indf.columns, pd.MultiIndex)
@@ -106,21 +118,10 @@ def apply_event_mask(indf: pd.DataFrame, event_mask: str | None = None) -> pd.Da
             "call analysis.define_signal() first."
         )
 
-    df = indf
-    # Normalize: convert None to "all" and validate
-    if event_mask is None:
-        event_mask = "all"
-    if event_mask not in {"all", "signal", "background"}:
-        raise ValueError(
-            f"event_mask={event_mask!r} is not valid. Choose from: 'all', 'signal', 'background', or None"
-        )
-
     # Apply: filter based on signal column (0 = signal, nonzero = background)
     if event_mask == "signal":
-        return df[df.signal == 0]
-    if event_mask == "background":
-        return df[df.signal != 0]
-    return df
+        return indf[indf.signal == 0]
+    return indf[indf.signal != 0]
 
 
 # ---------------------------------------------------------------------------
@@ -237,3 +238,24 @@ def bin_geometry(var) -> tuple[np.ndarray, np.ndarray]:
     centers = np.asarray(var.bin_centers)
     widths  = np.diff(np.asarray(var.bin_labels, dtype=float))
     return centers, widths
+
+
+# ---------------------------------------------------------------------------
+# Legend helpers
+# ---------------------------------------------------------------------------
+
+def _data_first(handles: list, labels: list, label: str | None = None) -> tuple[list, list]:
+    """Return (handles, labels) with the data entry moved to the front.
+
+    The data entry is the one whose label equals ``label`` when given,
+    otherwise the first label starting with 'data' (case-insensitive).
+    Order of the remaining entries is preserved.
+    """
+    if label is not None:
+        idx = labels.index(label) if label in labels else None
+    else:
+        idx = next((i for i, l in enumerate(labels) if l.lower().startswith('data')), None)
+    if idx is None or idx == 0:
+        return list(handles), list(labels)
+    order = [idx] + [i for i in range(len(labels)) if i != idx]
+    return [handles[i] for i in order], [labels[i] for i in order]

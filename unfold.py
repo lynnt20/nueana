@@ -12,8 +12,9 @@ from dataclasses import dataclass
 from collections.abc import Callable
 from matplotlib.gridspec import GridSpec
 import matplotlib.colors as mcolors
+import matplotlib as mpl
 
-from .utils import ensure_lexsorted, get_hist1d, get_hist2d, bin_geometry
+from .utils import ensure_lexsorted, get_hist1d, get_hist2d, bin_geometry, _data_first
 from .classes import VariableConfig, SystematicsOutput
 from .syst import key_in_allowed, decompose_cov
 from .analysis import integrated_flux, NTARGETS
@@ -487,7 +488,7 @@ def plot_unfolded_result(
         )
         ls = truth_linestyles.get(label, '-')
         ax.stairs(
-            plotted / widths, bins, lw=1.5, color=color, alpha=0.9,
+            plotted / widths, bins, lw=1.5, color=color,
             linestyle=ls,
             label=chisq_label_fmt(label, chisq, chisq_ndof),
         )
@@ -505,20 +506,15 @@ def plot_unfolded_result(
     ax.set_xticks(bins)
     if show_ratio:
         plt.setp(ax.get_xticklabels(), visible=False)
-        # ax_ratio.grid(alpha=0.25)
     else:
         ax.set_xticklabels(var.bin_labels)
-        ax.set_xlabel(x_label, fontsize=8)
+        ax.set_xlabel(x_label)
     if ylabel is None:
         ylabel = _xsec_ylabel(var)
     if ylabel:
-        ax.set_ylabel(ylabel, fontsize=8)
-    handles, labels = ax.get_legend_handles_labels()
-    if data_label in labels:
-        i = labels.index(data_label)
-        handles = [handles[i]] + handles[:i] + handles[i+1:]
-        labels  = [labels[i]]  + labels[:i]  + labels[i+1:]
-    ax.legend(handles, labels, frameon=False, fontsize=7)
+        ax.set_ylabel(ylabel)
+    handles, labels = _data_first(*ax.get_legend_handles_labels(), label=data_label)
+    ax.legend(handles, labels, frameon=False)
 
     if show_ratio:
         # Determine the shared outer error used in the main panel (per bin).
@@ -566,10 +562,13 @@ def plot_unfolded_result(
 
         ax_ratio.axhline(1, color='gray', linestyle='--', linewidth=1, zorder=0,alpha=0.5)
         ax_ratio.set_ylim(ratio_min, ratio_max)
-        ax_ratio.set_ylabel("Data/Pred.", fontsize=8)
+        ax_ratio.set_ylabel("Data/Pred.")
         ax_ratio.set_xticks(bins)
         ax_ratio.set_xticklabels(var.bin_labels)
-        ax_ratio.set_xlabel(x_label, fontsize=8)
+        ax_ratio.set_xlabel(x_label)
+        ax_ratio.yaxis.set_minor_locator(mpl.ticker.AutoMinorLocator())
+        ax_ratio.grid(True, which='major', linewidth=0.8, alpha=0.75, linestyle='--')
+        ax_ratio.grid(True, which='minor', linewidth=0.8, alpha=0.5, linestyle=':')
 
     return {
         "ax":        ax,
