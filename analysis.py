@@ -46,7 +46,7 @@ from functools import partial
 from . import config
 from .classes import CutSpec, VariableConfig
 from .selection import modify_cut, drop_cuts, select
-from .utils import ensure_lexsorted, get_hist1d
+from .utils import ensure_lexsorted, get_hist1d, _col
 from makedf.util import *
 from pyanalib.pandas_helpers import *
 
@@ -60,6 +60,11 @@ __all__ = [
     'pdg_categories', 'pdg_dict',
     'mode_categories', 'mode_dict',
     'category_dict_signal', 'category_dict_control', 'detvar_subcat_dict',
+    # paper presentation and uncertainty choices
+    'signal_categories_paper', 'signal_hatch_paper',
+    'sideband_categories_paper', 'sideband_hatch_paper',
+    'truth_nuebar_mask', 'generator_colors', 'generator_linestyles',
+    'ALL_UNCERTAINTY_KEYS', 'DETVAR_KEYS_EXCLUDED',
     # flux and normalisation
     'nue_flux', 'flux_vals', 'integrated_flux',
     'POT_NORM_UNC', 'NTARGETS_UNC',
@@ -118,12 +123,12 @@ signal_dict = {k: v["value"] for k, v in signal_categories.items()}
 # "mask" callable (indf -> bool Series) further restricts an entry; see
 # fill_signal_category_hists.
 signal_categories_external = {
-    "nueCC":        {"values": [0],    "label": r"CC $\nu_e$",         "color": "C0"},
-    "numuCCpi0":    {"values": [1],    "label": r"CC $\nu_\mu\pi^0$",  "color": "C1"},
-    "NCpi0":        {"values": [2],    "label": r"NC $\nu\pi^0$",      "color": "C2"},
-    "other_nu":     {"values": [3,4,5],"label": r"other $\nu$",        "color": "C3"},
-    "nonFV_dirt":   {"values": [6,7],  "label": r"non-FV $\nu$",       "color": "C5"},
-    "cosmic_bkg":   {"values": [8,9],  "label": "cosmic",              "color": "darkgray"},
+    "nueCC":        {"values": [0],    "label": r"$\nu_e$ CC",           "color": "C0"},
+    "numuCCpi0":    {"values": [1],    "label": r"$\nu_\mu$ CC $\pi^0$", "color": "C1"},
+    "NCpi0":        {"values": [2],    "label": r"$\nu$ NC $\pi^0$",     "color": "C2"},
+    "other_nu":     {"values": [3,4,5],"label": r"Other $\nu$",          "color": "C3"},
+    "nonFV_dirt":   {"values": [6,7],  "label": r"Non-FV $\nu$",         "color": "C5"},
+    "cosmic_bkg":   {"values": [8,9],  "label": "Cosmic",                "color": "darkgray"},
 }
 
 generic_categories = {
@@ -196,14 +201,19 @@ def fill_signal_category_hists(
     completeness or overlap.
     """
     out = np.zeros((len(categories), len(bins) - 1))
+    # Select columns before rows: indf[mask] would copy every column (including
+    # all universe weights) just to read one variable.
+    data    = indf[var]
+    weights = indf[weight_col] if weight_col is not None else None
+    signal  = indf.signal
     for i, entry in enumerate(categories.values()):
         vals = entry["values"] if "values" in entry else [entry["value"]]
-        mask = indf.signal.isin(vals)
+        mask = signal.isin(vals)
         if "mask" in entry:
             mask = mask & np.asarray(entry["mask"](indf), dtype=bool)
         out[i] = get_hist1d(
-            data=indf[mask][var],
-            weights=indf[mask][weight_col] if weight_col is not None else None,
+            data=data[mask],
+            weights=weights[mask] if weights is not None else None,
             bins=bins, overflow=overflow,
         )
     return out
@@ -333,6 +343,77 @@ detvar_subcat_dict = {
     'calorimetry': {'color': 'darkred',       'label': 'calorimetry', 'line': '--'},
     'DetVar':      {'color': 'orange',        'label': 'DetVar',      'line': '-'},
 }
+
+
+# ---------------------------------------------------------------------------
+# Paper presentation and uncertainty choices
+#
+# Category dicts, hatches, and generator styles used for the published nueCC
+# inclusive figures, plus the uncertainty-key choices applied to every result.
+# Hatch lists are ordered to match their category dict.
+# ---------------------------------------------------------------------------
+
+def truth_nuebar_mask(indf: pd.DataFrame) -> pd.Series:
+    """Boolean mask of rows whose true neutrino is a nuebar (``slc.truth.pdg == -12``).
+
+    Uses a direct column key rather than ``indf.slc.truth.pdg``, which is very
+    slow on frames carrying universe-weight columns under ``slc.truth``. Suitable
+    as a category ``"mask"`` or a ``plot_mc_data_ccbc(signal_split=)`` mask.
+    """
+    return indf[_col(indf, 'slc', 'truth', 'pdg')] == -12
+
+
+# Signal region: nueCC split into nue / nuebar sub-stacks for display via "mask";
+# the signal column itself is untouched (both entries select signal == 0).
+signal_categories_paper = {
+    "numuCCpi0":  {"values": [1],          "label": r"$\nu_\mu$ CC $\pi^0$", "color": "C1"},
+    "NCpi0":      {"values": [2],          "label": r"$\nu$ NC $\pi^0$",     "color": "C2"},
+    "other_numu": {"values": [3],          "label": r"Other $\nu_\mu$ CC",   "color": "C3"},
+    "other_nu":   {"values": [4, 5, 6, 7], "label": r"Other $\nu$",          "color": "C4"},
+    "cosmic_bkg": {"values": [8, 9],       "label": "Cosmic",                "color": "darkgray"},
+    "nuebarCC":   {"values": [0],          "label": r"$\bar{\nu}_e$ CC",     "color": "#22577A",
+                   "mask": truth_nuebar_mask},
+    "nueCC":      {"values": [0],          "label": r"$\nu_e$ CC",           "color": "C0",
+                   "mask": lambda df: ~truth_nuebar_mask(df)},
+}
+signal_hatch_paper = ["//", "", "..", "", "||", "\\\\", ""]
+
+# Sideband (control) region: nueCC is folded into "Other nu".
+sideband_categories_paper = {
+    "numuCCpi0":  {"values": [1],             "label": r"$\nu_\mu$ CC $\pi^0$", "color": "C1"},
+    "NCpi0":      {"values": [2],             "label": r"$\nu$ NC $\pi^0$",     "color": "C2"},
+    "other_numu": {"values": [3],             "label": r"Other $\nu_\mu$ CC",   "color": "C3"},
+    "other_nu":   {"values": [0, 4, 5, 6, 7], "label": r"Other $\nu$",          "color": "C4"},
+    "cosmic_bkg": {"values": [8, 9],          "label": "Cosmic",                "color": "darkgray"},
+}
+sideband_hatch_paper = ["//", "", "..", "", "||"]
+
+# Generator-prediction styles for plot_unfolded_result(truth_colors=, truth_linestyles=).
+generator_colors = {
+    "NuWro":      "C3",
+    "GENIE Ar23": "C0",
+    "NEUT":       "C4",
+    "GiBUU":      "yellowgreen",
+}
+generator_linestyles = {
+    "NuWro":      (0, (3, 1, 1, 1)),
+    "GENIE Ar23": "-",
+    "NEUT":       (0, (1, 1)),
+    "GiBUU":      (0, (5, 1)),
+}
+
+# Every uncertainty category included in the CCBC constraint and total covariance.
+ALL_UNCERTAINTY_KEYS = (
+    "GENIE", "Flux", "Geant4", "MCstat", "DetVar",
+    "BeamExposure", "Cosmic", "NTargets", "OffbeamStat",
+)
+
+# Detector variations excluded from the final result (remove with
+# funcs.drop_uncertainties).
+DETVAR_KEYS_EXCLUDED = (
+    "DetVar_0xsce_0",
+    "DetVar_2xsce_0",
+)
 
 
 # ---------------------------------------------------------------------------

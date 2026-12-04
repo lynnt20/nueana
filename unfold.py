@@ -22,6 +22,7 @@ from .funcs import chi_squared, format_chisq_label
 
 __all__ = [
     'UnfoldInput',
+    'integrated_xsec',
     'get_response_matrix',
     'plot_unfolded_result',
 ]
@@ -256,6 +257,81 @@ class UnfoldInput:
             syst_covs=covs_1bin,
             mcbnb_pot=self.mcbnb_pot,
         )
+
+
+def integrated_xsec(
+    uinp: UnfoldInput,
+    measure,
+    total_cov: np.ndarray,
+    stat_cov: np.ndarray | None = None,
+    xsec_scale: float | None = None,
+    predictions: dict | None = None,
+) -> dict:
+    """Flux-integrated cross section from a background-subtracted event count.
+
+    For a single bin, unfolding reduces to an efficiency correction, so the
+    measurement is::
+
+        sigma = N / eff * xsec_scale
+
+    with ``eff`` the total signal efficiency (``uinp.integrate().response``)
+    and ``xsec_scale`` the same default as :meth:`UnfoldInput.unfold`. Errors
+    use the same rotation ``xsec_scale / eff``.
+
+    Parameters
+    ----------
+    uinp : UnfoldInput
+        Multi-bin or already-integrated input; multi-bin inputs are collapsed
+        with :meth:`UnfoldInput.integrate`.
+    measure : float or array-like of length 1
+        Background-subtracted signal count, in the same POT units as ``uinp``
+        (mcbnb_pot), e.g. ``(N_data - B_constrained) / data_scale``.
+    total_cov : np.ndarray, shape (1, 1)
+        Total (stat + syst) variance of ``measure``, same units squared.
+    stat_cov : np.ndarray, shape (1, 1), optional
+        Data-statistical variance of ``measure``; enables the stat/syst split.
+    xsec_scale : float, optional
+        Defaults to ``1 / (integrated_flux * mcbnb_pot * NTARGETS)``.
+    predictions : dict of str -> float, optional
+        Model predictions of the integrated cross section (cm²/nucleon), each
+        compared to the measurement with χ² = (σ_model − σ)² / σ_err² (1 dof).
+
+    Returns
+    -------
+    dict
+        ``xsec``, ``total_err``, ``stat_err`` / ``syst_err`` (None without
+        ``stat_cov``), ``efficiency``, ``xsec_scale``, and ``predictions``:
+        ``{name: {'xsec', 'chisq', 'ndof', 'pval'}}``.
+    """
+    if np.asarray(uinp.response).shape != (1, 1):
+        uinp = uinp.integrate()
+    if xsec_scale is None:
+        xsec_scale = 1.0 / (integrated_flux * uinp.mcbnb_pot * NTARGETS)
+    eff = float(np.asarray(uinp.response)[0, 0])
+    rot = xsec_scale / eff
+
+    xsec      = float(np.ravel(measure)[0]) * rot
+    total_err = float(np.sqrt(np.asarray(total_cov, dtype=float).reshape(-1)[0])) * rot
+    if stat_cov is not None:
+        stat_err = float(np.sqrt(np.asarray(stat_cov, dtype=float).reshape(-1)[0])) * rot
+        syst_err = float(np.sqrt(max(0.0, total_err**2 - stat_err**2)))
+    else:
+        stat_err = syst_err = None
+
+    comparisons = {}
+    if predictions:
+        from scipy.stats import chi2 as _chi2
+        for name, pred in predictions.items():
+            chisq = (float(pred) - xsec) ** 2 / total_err ** 2
+            comparisons[name] = {
+                'xsec': float(pred), 'chisq': chisq, 'ndof': 1,
+                'pval': float(1.0 - _chi2.cdf(chisq, df=1)),
+            }
+
+    return {
+        'xsec': xsec, 'total_err': total_err, 'stat_err': stat_err, 'syst_err': syst_err,
+        'efficiency': eff, 'xsec_scale': xsec_scale, 'predictions': comparisons,
+    }
 
 
 def get_response_matrix(

@@ -37,6 +37,8 @@ import warnings
 import numpy as np
 import pandas as pd
 
+from .utils import _col
+
 __all__ = [
     'is_fix_applied',
     'applied_fixes',
@@ -64,15 +66,6 @@ def _flag_col(df: pd.DataFrame, name: str):
         return key
     depth = df.columns.nlevels
     return tuple([key] + [''] * (depth - 1))
-
-
-def _col(df: pd.DataFrame, *parts: str) -> tuple:
-    """Build a column key padded to df's MultiIndex depth."""
-    if not isinstance(df.columns, pd.MultiIndex):
-        return parts[0] if len(parts) == 1 else parts
-    depth = df.columns.nlevels
-    pad = max(0, depth - len(parts))
-    return tuple(parts) + ('',) * pad
 
 
 def is_fix_applied(df: pd.DataFrame, name: str) -> bool:

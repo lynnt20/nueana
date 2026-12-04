@@ -241,6 +241,25 @@ def bin_geometry(var) -> tuple[np.ndarray, np.ndarray]:
 
 
 # ---------------------------------------------------------------------------
+# Column-key helpers
+# ---------------------------------------------------------------------------
+
+def _col(df: pd.DataFrame, *parts: str) -> tuple:
+    """Build a column key padded to df's MultiIndex depth.
+
+    Prefer ``df[_col(df, 'slc', 'truth', 'pdg')]`` over chained attribute
+    access (``df.slc.truth.pdg``) on wide frames: chained access materializes
+    each intermediate sub-frame, including every universe-weight column
+    stored under ``('slc', 'truth', ...)``, and is orders of magnitude slower.
+    """
+    if not isinstance(df.columns, pd.MultiIndex):
+        return parts[0] if len(parts) == 1 else parts
+    depth = df.columns.nlevels
+    pad = max(0, depth - len(parts))
+    return tuple(parts) + ('',) * pad
+
+
+# ---------------------------------------------------------------------------
 # Legend helpers
 # ---------------------------------------------------------------------------
 

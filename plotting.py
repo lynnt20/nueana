@@ -26,8 +26,12 @@ except Exception:
     chi2_dist = None
 
 __all__ = [
+    'format_sci',
     'annotate_sbnd',
+    'annotate_sbnd_exposure',
     'annotate_chisq',
+    'make_ratio_grid',
+    'plot_annotated_matrix',
     'register_category_type',
     'plot_var',
     'plot_var_pdg',
@@ -92,7 +96,7 @@ def _clipped_minor_locator(xmin, xmax):
     return _L()
 
 
-def _format_sci(val: float, decimals: int = 2) -> str:
+def format_sci(val: float, decimals: int = 2) -> str:
     """Render a scalar in ``mantissa × 10^exp`` form as a LaTeX math string."""
     if val == 0:
         return "0"
@@ -315,6 +319,100 @@ def annotate_sbnd(ax, internal=True):
     # ax.annotate("GENIE v3.40 AR23_00i_00_000", xy=(1.0, 1.02), xycoords='axes fraction', ha='right', color='gray')
 
 
+def annotate_sbnd_exposure(
+    ax: plt.Axes,
+    pot: float | None = None,
+    label_x: float = 0.73,
+    pot_fontsize: float = 8,
+) -> None:
+    """Stamp a bold "SBND" label and, optionally, the data exposure above *ax*.
+
+    Publication-style counterpart to :func:`annotate_sbnd`: "SBND" is
+    right-aligned at ``label_x`` (axes fraction) and ``"<pot> POT"`` (via
+    :func:`format_sci`) is right-aligned at the right edge, both just above
+    the axes.
+    """
+    ax.annotate(r'$\mathbf{SBND}$', xycoords='axes fraction', xy=(label_x, 1.02),
+                ha='right', color='black')
+    if pot is not None:
+        ax.annotate(format_sci(pot, decimals=2) + " POT", xycoords='axes fraction',
+                    xy=(1.0, 1.02), ha='right', color='black', fontsize=pot_fontsize)
+
+
+def make_ratio_grid(
+    ncols: int = 2,
+    figsize: tuple[float, float] = (6.75 * 1.5, 3 * 1.5),
+    height_ratios: tuple[float, float] = (4, 1),
+    hspace: float = 0.075,
+    wspace: float = 0.25,
+    dpi: float | None = None,
+) -> tuple[plt.Figure, list[plt.Axes], list[plt.Axes]]:
+    """Create ``ncols`` side-by-side (main, ratio) axis pairs.
+
+    Each ratio axis shares its x-axis with the main axis above it. The axes
+    can be passed straight to ``plot_mc_data(fig=, ax_main=, ax_sub=)``,
+    ``plot_mc_data_ccbc`` or ``plot_unfolded_result(ax=, ax_ratio=)``.
+
+    Returns
+    -------
+    fig, axes_main, axes_sub
+        The figure and lists of main / ratio axes, left to right.
+    """
+    fig = plt.figure(figsize=figsize, dpi=dpi)
+    gs = GridSpec(2, ncols, height_ratios=list(height_ratios), hspace=hspace, wspace=wspace)
+    axes_main = [fig.add_subplot(gs[0, i]) for i in range(ncols)]
+    axes_sub  = [fig.add_subplot(gs[1, i], sharex=axes_main[i]) for i in range(ncols)]
+    return fig, axes_main, axes_sub
+
+
+def plot_annotated_matrix(
+    ax: plt.Axes,
+    data: np.ndarray,
+    xedges: np.ndarray,
+    yedges: np.ndarray,
+    vmin: float | None = None,
+    vmax: float | None = None,
+    cmap: str = 'crest',
+    fmt: str = ".2f",
+    xticklabels: list | None = None,
+    yticklabels: list | None = None,
+    square: bool = True,
+):
+    """Draw ``data`` as a pcolormesh with each cell's value printed on it.
+
+    ``data[j, i]`` is drawn in the cell spanning ``xedges[i:i+2]`` ×
+    ``yedges[j:j+2]`` (pcolormesh convention). Text is white on dark cells
+    and black on light ones. When tick labels are given, ticks are placed at
+    the edges with those labels (e.g. ``var.bin_labels``).
+
+    Returns
+    -------
+    QuadMesh
+        The mesh, for use with ``fig.colorbar``.
+    """
+    mesh = ax.pcolormesh(xedges, yedges, data, vmin=vmin, vmax=vmax, cmap=cmap)
+    ax.set_axisbelow(False)
+    ax.grid(color='black', linewidth=0.5)
+    cmap_obj = plt.get_cmap(cmap)
+    norm = mesh.norm
+    xcen = 0.5 * (np.asarray(xedges)[:-1] + np.asarray(xedges)[1:])
+    ycen = 0.5 * (np.asarray(yedges)[:-1] + np.asarray(yedges)[1:])
+    for j, yc in enumerate(ycen):
+        for i, xc in enumerate(xcen):
+            val = data[j, i]
+            r, g, b, _ = cmap_obj(norm(val))
+            lum = 0.299 * r + 0.587 * g + 0.114 * b
+            ax.text(xc, yc, format(val, fmt), ha='center', va='center', fontsize='small',
+                    color='white' if lum < 0.5 else 'black')
+    if xticklabels is not None:
+        ax.set_xticks(xedges, labels=xticklabels)
+    if yticklabels is not None:
+        ax.set_yticks(yedges, labels=yticklabels)
+    if square:
+        ax.set_box_aspect(1)
+    return mesh
+
+
 def annotate_chisq(
     ax,
     chisq: float,
@@ -440,7 +538,7 @@ def plot_var(indf: pd.DataFrame,
       ``signal_categories_external``, or a user-defined scheme. Entries may carry either
       ``"value"`` (int) or ``"values"`` (list of ints) for multi-signal-type merging,
       plus an optional ``"mask"`` callable (``indf -> bool Series``) that further
-      restricts the entry, e.g. to split nueCC by ``df.slc.truth.pdg`` for display.
+      restricts the entry, e.g. ``analysis.truth_nuebar_mask`` to split nueCC for display.
     - ``pdg=True``: stack by leading-particle PDG code (``pdg_categories``).
     - ``mode=True``: stack by GENIE interaction mode (``mode_categories``).
 
@@ -1130,10 +1228,11 @@ def plot_mc_data_ccbc(
         Carve the signal stack into two sub-stacks for display. Dict with keys
         ``mask`` (callable returning a boolean Series/array), ``label``,
         ``color``, and optionally ``hatch`` (default ``"\\\\"``). The mask
-        receives the signal-only DataFrame (``mc_df[sig_mask]``), so a typical
-        use is ``lambda df: df.slc.truth.pdg == -12``. The per-bin sub-signal
-        fraction from ``mc_df`` is applied to the signal stack, so the split
-        never exceeds the signal stack. The CCBC covariance and total-error band
+        receives ``mc_df`` and is combined with the signal selection, e.g.
+        ``analysis.truth_nuebar_mask``. Use direct column keys in masks, not
+        chained access like ``df.slc.truth.pdg`` (very slow on wide frames).
+        The per-bin sub-signal fraction from ``mc_df`` is applied to the
+        signal stack, so the split never exceeds the signal stack. The CCBC covariance and total-error band
         are unchanged — this is a visual split only.
     counts : bool, default False
         If True, append scaled event counts to each category's legend label.
@@ -1172,14 +1271,17 @@ def plot_mc_data_ccbc(
     _weight_col = _get_weight_column(mc_df)
     _side_weight_col = _get_weight_column(side_mc_df)
 
+    # Columns first, then rows: mc_df[mask] would copy every universe column.
+    _mc_x = mc_df[var]
+    _mc_w = mc_df[_weight_col] if _weight_col else None
     cv_ps = get_hist1d(
-        data=mc_df[sig_mask][var],
-        weights=mc_df[sig_mask][_weight_col] if _weight_col else None,
+        data=_mc_x[sig_mask],
+        weights=_mc_w[sig_mask] if _mc_w is not None else None,
         bins=bins, overflow=overflow,
     )
     cv_bs = get_hist1d(
-        data=mc_df[bkg_mask][var],
-        weights=mc_df[bkg_mask][_weight_col] if _weight_col else None,
+        data=_mc_x[bkg_mask],
+        weights=_mc_w[bkg_mask] if _mc_w is not None else None,
         bins=bins, overflow=overflow,
     )
 
@@ -1265,13 +1367,13 @@ def plot_mc_data_ccbc(
     # split stays within [0, sig_hist] even when sig_hist comes from Ps_output
     # rather than from mc_df.
     if signal_split is not None:
-        _sig_df  = mc_df[sig_mask]
-        sub_mask = signal_split["mask"](_sig_df)
-        _sig_w   = _sig_df[_weight_col] if _weight_col else None
-        _df_sig  = get_hist1d(data=_sig_df[var], weights=_sig_w,
+        # Columns first, then rows: mc_df[sig_mask] would copy every universe column.
+        sub_mask = sig_mask & np.asarray(signal_split["mask"](mc_df), dtype=bool)
+        _x       = mc_df[var]
+        _w       = mc_df[_weight_col] if _weight_col else None
+        _df_sig  = get_hist1d(data=_x[sig_mask], weights=_w[sig_mask] if _w is not None else None,
                               bins=bins, overflow=overflow)
-        _df_sub  = get_hist1d(data=_sig_df[sub_mask][var],
-                              weights=_sig_w[sub_mask] if _sig_w is not None else None,
+        _df_sub  = get_hist1d(data=_x[sub_mask], weights=_w[sub_mask] if _w is not None else None,
                               bins=bins, overflow=overflow)
         sub_frac  = np.divide(_df_sub, _df_sig, out=np.zeros_like(_df_sig, dtype=float),
                               where=_df_sig > 0)
@@ -1668,7 +1770,7 @@ def plot_syst_category_breakdown(
             ax_cv = ax.twinx()
             ax_cv.stairs(cv_counts, bins, fill=True, alpha=0.25, color='steelblue', lw=0)
             ax_cv.set_ylim(bottom=0, top=np.max(cv_counts) * 1.25)
-            ax_cv.set_ylabel(f"Predicted Events ({_format_sci(_display_pot)} POT)", color='steelblue', alpha=0.7)
+            ax_cv.set_ylabel(f"Predicted Events ({format_sci(_display_pot)} POT)", color='steelblue', alpha=0.7)
             ax_cv.tick_params(axis='y', labelcolor='steelblue')
             ax_cv.set_zorder(ax.get_zorder() - 1)
             ax.set_facecolor('none')
@@ -1682,7 +1784,7 @@ def plot_syst_category_breakdown(
             if category not in cat.index:
                 continue
             style  = category_dict[category]
-            _label = (f"Data statistics\n[{_format_sci(_display_pot)} POT]"
+            _label = (f"Data statistics\n[{format_sci(_display_pot)} POT]"
                       if category == 'Datastat' else style['label'])
             _pct = f" ({sums.get(category, 0.):.1%})" if show_norm_pct else ""
             ax.stairs(
@@ -1940,7 +2042,7 @@ def plot_syst_summary(
             ax.stairs(
                 ds_unc * 100, bins,
                 lw=2.0, linestyle=_ds_style.get('line', ':'), color=_ds_style.get('color', 'C3'),
-                label=f"Data statistics\n[{_format_sci(_display_pot)} POT]{_pct}",
+                label=f"Data statistics\n[{format_sci(_display_pot)} POT]{_pct}",
             )
 
         # Total (stat + syst) line.

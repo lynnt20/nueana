@@ -10,6 +10,7 @@ from .selection import select
 from .selection import select_sideband
 from .utils import get_hist1d
 from .syst import calc_matrices, get_syst, get_syst_df, get_detvar_systs
+from .syst import _classify_category, _KEY_EXTRACTORS
 from .detvar import load_detvar_dict
 from .classes import SystematicsOutput, SystematicsInput, XSecInputs
 from .analysis import signal_dict, POT_NORM_UNC, NTARGETS_UNC
@@ -27,6 +28,8 @@ __all__ = [
     'add_ntargets_unc',
     'add_offbeam_stat_unc',
     'add_cosmic_unc',
+    'drop_uncertainty',
+    'drop_uncertainties',
     'get_intime_cov',
     'get_total_cov',
     'load_detvar_dicts',
@@ -85,9 +88,15 @@ def format_chisq_label(
     chisq: float,
     ndof: int,
     prefix: str = "",
+    sep: str = "\n",
 ) -> str:
-    """Legend label with χ²/dof and p-value when scipy is available."""
-    base = prefix + label + "\n" + rf"$\chi^2$/dof={chisq:.1f}/{ndof}"
+    """Legend label with χ²/dof and p-value when scipy is available.
+
+    ``sep`` separates the label from the χ² text; pass e.g. ``sep="  "`` for a
+    single-line label (``functools.partial(format_chisq_label, sep="  ")``
+    works as a ``chisq_label_fmt`` callback).
+    """
+    base = prefix + label + sep + rf"$\chi^2$/dof={chisq:.1f}/{ndof}"
     try:
         from scipy.stats import chi2 as _chi2
         pval = 1.0 - _chi2.cdf(chisq, df=ndof)
@@ -493,6 +502,80 @@ def add_cosmic_unc(
         sum_value=_safe_norm(intime_sigma_norm, cv_rate),
         sum_value_xsec=_safe_norm(intime_sigma_norm, cv_xsec) if result.has_xsec else None,
     )
+
+
+def _syst_df_key(key: str) -> tuple[str | None, str]:
+    """Return the (category, key) pair that ``syst.get_syst_df`` records for a dict key."""
+    category = _classify_category(key)
+    extractor = _KEY_EXTRACTORS.get(category)
+    return category, (extractor(key) if extractor is not None else key)
+
+
+def drop_uncertainty(
+    result: SystematicsOutput,
+    key: str,
+    df_key: str | None = None,
+) -> SystematicsOutput:
+    """Return a copy of ``result`` with one uncertainty entry removed.
+
+    Inverse of :func:`add_uncertainty`: the entry's covariance is subtracted
+    from ``rate_cov`` (and ``xsec_cov`` when present), and its row is removed
+    from the syst dicts and syst DataFrames.
+
+    Parameters
+    ----------
+    result : SystematicsOutput
+        Output of :func:`get_total_cov` (or a previous add/drop call).
+    key : str
+        Key in ``rate_syst_dict`` / ``xsec_syst_dict``, e.g. ``'DetVar_0xsce_0'``.
+    df_key : str, optional
+        Value of the ``key`` column to drop from the syst DataFrames. By
+        default it is derived the same way ``syst.get_syst_df`` builds it
+        (e.g. ``'DetVar_0xsce_0'`` → ``'0xsce_0'``) and matched together with
+        the category; when given, rows are matched on ``key`` alone.
+
+    Raises
+    ------
+    KeyError
+        If ``key`` is in neither the rate nor the xsec syst dict.
+    """
+    in_rate = key in result.rate_syst_dict
+    in_xsec = result.has_xsec and key in (result.xsec_syst_dict or {})
+    if not (in_rate or in_xsec):
+        raise KeyError(f"uncertainty {key!r} not found in rate_syst_dict or xsec_syst_dict")
+
+    if df_key is None:
+        category, df_key = _syst_df_key(key)
+    else:
+        category = None
+
+    def _drop_rows(df):
+        hit = df['key'] == df_key
+        if category is not None:
+            hit &= df['category'] == category
+        return df[~hit].reset_index(drop=True)
+
+    changes = {}
+    if in_rate:
+        changes.update(
+            rate_cov=result.rate_cov - result.rate_syst_dict[key]['cov'],
+            rate_syst_dict={k: v for k, v in result.rate_syst_dict.items() if k != key},
+            rate_syst_df=_drop_rows(result.rate_syst_df),
+        )
+    if in_xsec:
+        changes.update(
+            xsec_cov=result.xsec_cov - result.xsec_syst_dict[key]['cov'],
+            xsec_syst_dict={k: v for k, v in result.xsec_syst_dict.items() if k != key},
+            xsec_syst_df=_drop_rows(result.xsec_syst_df),
+        )
+    return replace(result, **changes)
+
+
+def drop_uncertainties(result: SystematicsOutput, keys) -> SystematicsOutput:
+    """Apply :func:`drop_uncertainty` for each key in ``keys``."""
+    for key in keys:
+        result = drop_uncertainty(result, key)
+    return result
 
 
 def get_intime_cov(selected_df, var, bins,
