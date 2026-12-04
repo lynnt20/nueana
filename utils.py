@@ -27,8 +27,12 @@ def ensure_lexsorted(frame, axis):
         DataFrame with sorted index/columns if MultiIndex, otherwise unchanged.
     """
     # axis: 0 -> index, 1 -> columns
+    # MultiIndex.lexsort_depth is not public in pandas 2.x (a getattr fallback
+    # made this sort, and copy the whole frame, on every call);
+    # is_monotonic_increasing is public and true exactly when sort_index
+    # would leave the order unchanged.
     idx = frame.index if axis == 0 else frame.columns
-    if isinstance(idx, pd.MultiIndex) and getattr(idx, "lexsort_depth", 0) < idx.nlevels:
+    if isinstance(idx, pd.MultiIndex) and not idx.is_monotonic_increasing:
         # sort by all levels (returns a new frame)
         return frame.sort_index(axis=axis)
     return frame

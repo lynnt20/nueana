@@ -61,8 +61,8 @@ __all__ = [
     'mode_categories', 'mode_dict',
     'category_dict_signal', 'category_dict_control', 'detvar_subcat_dict',
     # paper presentation and uncertainty choices
-    'signal_categories_paper', 'signal_hatch_paper',
-    'sideband_categories_paper', 'sideband_hatch_paper',
+    'signal_hatch_external',
+    'sideband_categories_external', 'sideband_hatch_external',
     'truth_nuebar_mask', 'generator_colors', 'generator_linestyles',
     'ALL_UNCERTAINTY_KEYS', 'DETVAR_KEYS_EXCLUDED',
     # flux and normalisation
@@ -117,18 +117,34 @@ signal_categories = {
 }
 signal_dict = {k: v["value"] for k, v in signal_categories.items()}
 
-# Simplified category scheme for external plots.  Each entry carries "values" (a list of
-# signal_dict integers) rather than a single "value", so multiple internal categories are
-# folded into one stack without modifying the signal column on the dataframe. An optional
-# "mask" callable (indf -> bool Series) further restricts an entry; see
-# fill_signal_category_hists.
+def truth_nuebar_mask(indf: pd.DataFrame) -> pd.Series:
+    """Boolean mask of rows whose true neutrino is a nuebar (``slc.truth.pdg == -12``).
+
+    Uses a direct column key rather than ``indf.slc.truth.pdg``, which is very
+    slow on frames carrying universe-weight columns under ``slc.truth``. Suitable
+    as a category ``"mask"`` or a ``plot_mc_data_ccbc(signal_split=)`` mask.
+    """
+    return indf[_col(indf, 'slc', 'truth', 'pdg')] == -12
+
+
+# Simplified category scheme for external plots (the published signal-region
+# figures).  Each entry carries "values" (a list of signal_dict integers) rather
+# than a single "value", so multiple internal categories are folded into one
+# stack without modifying the signal column on the dataframe. An optional "mask"
+# callable (indf -> bool Series) further restricts an entry; see
+# fill_signal_category_hists. Here nueCC is split into nue / nuebar sub-stacks
+# via "mask" (both entries select signal == 0), so the input must carry
+# slc.truth.pdg. Pair with signal_hatch_external.
 signal_categories_external = {
-    "nueCC":        {"values": [0],    "label": r"$\nu_e$ CC",           "color": "C0"},
-    "numuCCpi0":    {"values": [1],    "label": r"$\nu_\mu$ CC $\pi^0$", "color": "C1"},
-    "NCpi0":        {"values": [2],    "label": r"$\nu$ NC $\pi^0$",     "color": "C2"},
-    "other_nu":     {"values": [3,4,5],"label": r"Other $\nu$",          "color": "C3"},
-    "nonFV_dirt":   {"values": [6,7],  "label": r"Non-FV $\nu$",         "color": "C5"},
-    "cosmic_bkg":   {"values": [8,9],  "label": "Cosmic",                "color": "darkgray"},
+    "numuCCpi0":  {"values": [1],          "label": r"$\nu_\mu$ CC $\pi^0$", "color": "C1"},
+    "NCpi0":      {"values": [2],          "label": r"$\nu$ NC $\pi^0$",     "color": "C2"},
+    "other_numu": {"values": [3],          "label": r"Other $\nu_\mu$ CC",   "color": "C3"},
+    "other_nu":   {"values": [4, 5, 6, 7], "label": r"Other $\nu$",          "color": "C4"},
+    "cosmic_bkg": {"values": [8, 9],       "label": "Cosmic",                "color": "darkgray"},
+    "nuebarCC":   {"values": [0],          "label": r"$\bar{\nu}_e$ CC",     "color": "#22577A",
+                   "mask": truth_nuebar_mask},
+    "nueCC":      {"values": [0],          "label": r"$\nu_e$ CC",           "color": "C0",
+                   "mask": lambda df: ~truth_nuebar_mask(df)},
 }
 
 generic_categories = {
@@ -353,40 +369,18 @@ detvar_subcat_dict = {
 # Hatch lists are ordered to match their category dict.
 # ---------------------------------------------------------------------------
 
-def truth_nuebar_mask(indf: pd.DataFrame) -> pd.Series:
-    """Boolean mask of rows whose true neutrino is a nuebar (``slc.truth.pdg == -12``).
-
-    Uses a direct column key rather than ``indf.slc.truth.pdg``, which is very
-    slow on frames carrying universe-weight columns under ``slc.truth``. Suitable
-    as a category ``"mask"`` or a ``plot_mc_data_ccbc(signal_split=)`` mask.
-    """
-    return indf[_col(indf, 'slc', 'truth', 'pdg')] == -12
-
-
-# Signal region: nueCC split into nue / nuebar sub-stacks for display via "mask";
-# the signal column itself is untouched (both entries select signal == 0).
-signal_categories_paper = {
-    "numuCCpi0":  {"values": [1],          "label": r"$\nu_\mu$ CC $\pi^0$", "color": "C1"},
-    "NCpi0":      {"values": [2],          "label": r"$\nu$ NC $\pi^0$",     "color": "C2"},
-    "other_numu": {"values": [3],          "label": r"Other $\nu_\mu$ CC",   "color": "C3"},
-    "other_nu":   {"values": [4, 5, 6, 7], "label": r"Other $\nu$",          "color": "C4"},
-    "cosmic_bkg": {"values": [8, 9],       "label": "Cosmic",                "color": "darkgray"},
-    "nuebarCC":   {"values": [0],          "label": r"$\bar{\nu}_e$ CC",     "color": "#22577A",
-                   "mask": truth_nuebar_mask},
-    "nueCC":      {"values": [0],          "label": r"$\nu_e$ CC",           "color": "C0",
-                   "mask": lambda df: ~truth_nuebar_mask(df)},
-}
-signal_hatch_paper = ["//", "", "..", "", "||", "\\\\", ""]
+# Hatches for signal_categories_external, in the same order as its entries.
+signal_hatch_external = ["//", "", "..", "", "||", "\\\\", ""]
 
 # Sideband (control) region: nueCC is folded into "Other nu".
-sideband_categories_paper = {
+sideband_categories_external = {
     "numuCCpi0":  {"values": [1],             "label": r"$\nu_\mu$ CC $\pi^0$", "color": "C1"},
     "NCpi0":      {"values": [2],             "label": r"$\nu$ NC $\pi^0$",     "color": "C2"},
     "other_numu": {"values": [3],             "label": r"Other $\nu_\mu$ CC",   "color": "C3"},
     "other_nu":   {"values": [0, 4, 5, 6, 7], "label": r"Other $\nu$",          "color": "C4"},
     "cosmic_bkg": {"values": [8, 9],          "label": "Cosmic",                "color": "darkgray"},
 }
-sideband_hatch_paper = ["//", "", "..", "", "||"]
+sideband_hatch_external = ["//", "", "..", "", "||"]
 
 # Generator-prediction styles for plot_unfolded_result(truth_colors=, truth_linestyles=).
 generator_colors = {
